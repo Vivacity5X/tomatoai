@@ -28,6 +28,8 @@ flowchart LR
   Teams[Product teams] -->|OpenAI-compatible API| Gateway[FastAPI gateway]
   Admin[Admin UI] --> Gateway
   Agent[Refund agent] --> Gateway
+  Internet[HTTPS clients] --> Caddy[Caddy TLS proxy]
+  Caddy --> Gateway
   Gateway -->|route, retry, fallback| Providers[Groq and Gemini]
   Gateway -->|trace events and eval jobs| Redis[(Redis Streams with AOF)]
   Redis --> TraceWorker[Trace worker]
@@ -38,7 +40,7 @@ flowchart LR
   Gateway --> Orders[(Mock orders table)]
 ```
 
-Docker Compose runs four services: the gateway, Redis, a trace worker, and an eval worker. Redis Streams persist queued trace and eval jobs with AOF. The services share the SQLite data volume in this reference deployment. Running the gateway directly with `uvicorn` uses in-process queues instead of Redis workers.
+Docker Compose runs Caddy, the gateway, Redis, a trace worker, and an eval worker. Redis Streams persist queued trace and eval jobs with AOF. The services share the SQLite data volume in this reference deployment. Running the gateway directly with `uvicorn` uses in-process queues instead of Redis workers.
 
 ## Run locally with uv
 
@@ -63,7 +65,7 @@ Open [http://localhost:8000/docs](http://localhost:8000/docs) for the API and [h
 
 ## Run the multi-service stack
 
-With Docker Compose installed and `.env` configured:
+With Docker Compose installed and `.env` configured (set `DOMAIN=localhost` for a local Compose run):
 
 ```powershell
 docker compose up --build -d
@@ -78,6 +80,51 @@ docker compose down
 ```
 
 Named volumes retain Redis and SQLite data. `docker compose down -v` removes those volumes and their local data.
+
+## Keep it live through 31 January
+
+For an unattended public demo, run this Compose stack on an always-on Linux VPS. A free sleeping service is a poor fit: Render documents that free web services can spin down after 15 idle minutes and that their local filesystem is ephemeral ([Render free-instance limits](https://render.com/docs/free)).
+
+One practical option is a 2-vCPU/4-GiB DigitalOcean Basic Droplet. The provider currently lists that size at $24/month before tax and optional backups ([Droplet pricing](https://www.digitalocean.com/pricing/droplets)); verify the selected region and live checkout price before creating it. Compute for about 40 days is roughly $32–$35 at the listed rate; domain registration, taxes, provider API usage, and any backups are additional. A single VPS is still one failure point and does not promise zero downtime.
+
+1. Create an Ubuntu 24.04 VPS, attach an SSH key, and note its public IP. A 2-vCPU/4-GiB machine gives this four-service demo room for the gateway, Redis, and workers.
+2. Point a DNS `A` record such as `tomato.example.com` at the VPS IP. Wait for the record to resolve.
+3. SSH into the VPS, install Docker Engine and the Compose plugin using the [official Ubuntu instructions](https://docs.docker.com/engine/install/ubuntu/), then allow SSH, HTTP, and HTTPS through the firewall. Keep port 8000 private; Compose binds it to loopback.
+
+   ```bash
+   sudo ufw allow OpenSSH
+   sudo ufw allow 80/tcp
+   sudo ufw allow 443/tcp
+   sudo ufw allow 443/udp
+   sudo ufw enable
+   sudo systemctl enable --now docker
+   ```
+
+4. Clone the public repository and create the server-only environment file:
+
+   ```bash
+   git clone https://github.com/Vivacity5X/tomatoai.git
+   cd tomatoai
+   cp .env.example .env
+   nano .env
+   ```
+
+   Set `DOMAIN=tomato.example.com`, a newly generated `ADMIN_TOKEN`, and the rotated provider keys. Set `ENABLE_TEST_HOOKS=true` only if the evaluation harness needs those public hooks. Keep `.env` on the VPS; do not commit it.
+
+5. Build and start the stack:
+
+   ```bash
+   docker compose up --build -d
+   docker compose ps
+   docker compose logs --tail=100 gateway caddy trace-worker eval-worker
+   ```
+
+   Caddy listens on ports 80/443, obtains and renews HTTPS certificates for the configured domain, and proxies to the gateway. Open `https://tomato.example.com/health`, then `https://tomato.example.com/admin`.
+
+6. Check `/health`, a chat call, the refund agent, and a background eval. Verify that `trace-worker` and `eval-worker` remain running. Compose uses `restart: unless-stopped`; enabling Docker at boot brings the stack back after a VPS reboot.
+7. Add an external uptime check for `/health`, review the provider usage dashboards, and back up the Docker volumes before making changes. Stop the VPS only after 31 January if you no longer need the demo; deleting its volumes removes the app data.
+
+This keeps the services running without your laptop being on. It does not remove the need to monitor VPS billing, provider API quotas, service logs, and disk backups.
 
 ## Try the gateway
 

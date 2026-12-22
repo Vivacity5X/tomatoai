@@ -18,7 +18,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       DATABASE_PATH: /app/data/tomato.db
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     restart: unless-stopped
     volumes:
       - tomato_data:/app/data
@@ -30,6 +30,23 @@ services:
       interval: 10s
       timeout: 3s
       retries: 10
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
 
   trace-worker:
     build: .
@@ -66,3 +83,5 @@ services:
 volumes:
   redis_data:
   tomato_data:
+  caddy_data:
+  caddy_config:
