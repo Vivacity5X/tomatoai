@@ -81,26 +81,41 @@ docker compose down
 
 Named volumes retain Redis and SQLite data. `docker compose down -v` removes those volumes and their local data.
 
-## Keep it live through 31 January
+## Live demo
 
-For an unattended public demo, run this Compose stack on an always-on Linux VPS. A free sleeping service is a poor fit: Render documents that free web services can spin down after 15 idle minutes and that their local filesystem is ephemeral ([Render free-instance limits](https://render.com/docs/free)).
+- API base URL: <https://ckstomatoai.duckdns.org>
+- Health: <https://ckstomatoai.duckdns.org/health>
+- Admin UI: <https://ckstomatoai.duckdns.org/admin>
 
-One practical option is a 2-vCPU/4-GiB DigitalOcean Basic Droplet. The provider currently lists that size at $24/month before tax and optional backups ([Droplet pricing](https://www.digitalocean.com/pricing/droplets)); verify the selected region and live checkout price before creating it. Compute for about 40 days is roughly $32–$35 at the listed rate; domain registration, taxes, provider API usage, and any backups are additional. A single VPS is still one failure point and does not promise zero downtime.
+The current demo runs on one Ubuntu EC2 instance using Docker Compose. Caddy terminates HTTPS, and the gateway, Redis, trace worker, and eval worker run as containers on that host. The setup is suitable for a demo, not high availability: SQLite and the containers share a single machine and its attached storage. The instance, storage, outbound traffic, and model-provider calls may use AWS or provider credits; check current account usage and billing. DuckDNS is pointed at the instance's public IPv4 address. If that address changes after stopping and starting EC2, update the DuckDNS record.
 
-1. Create an Ubuntu 24.04 VPS, attach an SSH key, and note its public IP. A 2-vCPU/4-GiB machine gives this four-service demo room for the gateway, Redis, and workers.
-2. Point a DNS `A` record such as `tomato.example.com` at the VPS IP. Wait for the record to resolve.
-3. SSH into the VPS, install Docker Engine and the Compose plugin using the [official Ubuntu instructions](https://docs.docker.com/engine/install/ubuntu/), then allow SSH, HTTP, and HTTPS through the firewall. Keep port 8000 private; Compose binds it to loopback.
+### Deploy on AWS EC2
 
-   ```bash
-   sudo ufw allow OpenSSH
-   sudo ufw allow 80/tcp
-   sudo ufw allow 443/tcp
-   sudo ufw allow 443/udp
-   sudo ufw enable
-   sudo systemctl enable --now docker
+1. Launch an Ubuntu EC2 instance. Select an instance type shown as eligible for your AWS account; this demo was installed on a 2-vCPU instance with about 1 GiB RAM and 20 GiB disk. Create and securely save a `.pem` key pair.
+2. In the instance security group, allow SSH (port 22) from your own IP, and HTTP (80) and HTTPS (443) from anywhere. Do not expose gateway port 8000.
+3. Create a free DuckDNS subdomain and point its IPv4 address at the instance's public IPv4 address. Keep ports 80 and 443 reachable so Caddy can issue and renew HTTPS certificates.
+4. Connect from PowerShell, replacing the hostname if needed:
+
+   ```powershell
+   ssh -i "$HOME\Downloads\tomatoai-key.pem" ubuntu@ec2-16-171-160-131.eu-north-1.compute.amazonaws.com
    ```
 
-4. Clone the public repository and create the server-only environment file:
+5. On Ubuntu, install Docker Compose and Git, enable Docker at boot, and add swap on a small-memory instance:
+
+   ```bash
+   sudo apt update
+   sudo apt install -y docker.io docker-compose-v2 git
+   sudo systemctl enable --now docker
+   sudo fallocate -l 2G /swapfile
+   sudo chmod 600 /swapfile
+   sudo mkswap /swapfile
+   sudo swapon /swapfile
+   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+   ```
+
+   Skip swap creation if `/swapfile` is already active. `Text file busy` or `Device or resource busy` means it is already enabled; verify with `swapon --show`.
+
+6. Clone the repository and create the server-only environment file:
 
    ```bash
    git clone https://github.com/Vivacity5X/tomatoai.git
@@ -109,30 +124,42 @@ One practical option is a 2-vCPU/4-GiB DigitalOcean Basic Droplet. The provider 
    nano .env
    ```
 
-   Set `DOMAIN=tomato.example.com`, a newly generated `ADMIN_TOKEN`, and the rotated provider keys. Set `ENABLE_TEST_HOOKS=true` only if the evaluation harness needs those public hooks. Keep `.env` on the VPS; do not commit it.
+   Set `DOMAIN` to the DuckDNS hostname, a new strong `ADMIN_TOKEN`, and your provider API keys. Set `ENABLE_TEST_HOOKS=true` if the evaluator needs the required team/provider hooks. Leave `REDIS_URL` blank; Compose supplies the internal Redis URL to the gateway and workers. Keep `.env` on EC2 and out of Git. Rotate any credentials previously pasted into chat or committed by mistake.
 
-5. Build and start the stack:
+7. Build and start the stack:
 
    ```bash
-   docker compose up --build -d
-   docker compose ps
-   docker compose logs --tail=100 gateway caddy trace-worker eval-worker
+   sudo docker compose up --build -d
+   sudo docker compose ps
+   curl https://YOUR-HOSTNAME/health
    ```
 
-   Caddy listens on ports 80/443, obtains and renews HTTPS certificates for the configured domain, and proxies to the gateway. Open `https://tomato.example.com/health`, then `https://tomato.example.com/admin`.
+   Replace `YOUR-HOSTNAME` with the DuckDNS hostname. Caddy obtains and renews the HTTPS certificate automatically. The app API is at the hostname root; the admin UI is `/admin`.
 
-6. Check `/health`, a chat call, the refund agent, and a background eval. Verify that `trace-worker` and `eval-worker` remain running. Compose uses `restart: unless-stopped`; enabling Docker at boot brings the stack back after a VPS reboot.
-7. Add an external uptime check for `/health`, review the provider usage dashboards, and back up the Docker volumes before making changes. Stop the VPS only after 31 January if you no longer need the demo; deleting its volumes removes the app data.
+8. To deploy later commits:
 
-This keeps the services running without your laptop being on. It does not remove the need to monitor VPS billing, provider API quotas, service logs, and disk backups.
+   ```bash
+   cd ~/tomatoai
+   git pull origin main
+   sudo docker compose up -d --build gateway trace-worker eval-worker
+   ```
+
+Compose uses `restart: unless-stopped`, and Docker is enabled at boot, so containers restart after an instance reboot. Monitor `sudo docker compose ps`, provider usage, and AWS billing. Do not run `docker compose down -v` unless you intend to delete persisted Redis and SQLite data.
 
 ## Try the gateway
 
-Create a team through the test hook. The returned API key is shown once, so keep it in your current shell:
+Set `$base` to the live deployment or your local server. The deployed URL enables HTTPS:
+
+```powershell
+$base = "https://ckstomatoai.duckdns.org"
+# For local development instead, use: $base = "http://localhost:8000"
+```
+
+Create a team through the test hook. The returned API key is shown once, so keep it private in your current shell:
 
 ```powershell
 $team = Invoke-RestMethod -Method Post `
-  -Uri http://localhost:8000/api/eval/team `
+  -Uri "$base/api/eval/team" `
   -ContentType 'application/json' `
   -Body '{"name":"support-demo","rpm":60,"budget_inr":1000,"blocked_topics":[]}'
 
@@ -145,7 +172,7 @@ Send an OpenAI-compatible chat request:
 $body = '{"model":"auto","messages":[{"role":"user","content":"Summarize the refund policy briefly."}]}'
 
 Invoke-RestMethod -Method Post `
-  -Uri http://localhost:8000/v1/chat/completions `
+  -Uri "$base/v1/chat/completions" `
   -Headers @{ Authorization = "Bearer $key" } `
   -ContentType 'application/json' `
   -Body $body
@@ -157,7 +184,7 @@ To force Groq to be treated as failed for one request and check fallback:
 $body = '{"model":"auto","messages":[{"role":"user","content":"Unique chaos check 48291. Reply with one word."}]}'
 
 Invoke-RestMethod -Method Post `
-  -Uri http://localhost:8000/v1/chat/completions `
+  -Uri "$base/v1/chat/completions" `
   -Headers @{
     Authorization = "Bearer $key"
     "X-Tomato-Chaos" = "fail-provider=groq"
@@ -173,7 +200,7 @@ For SSE streaming, use `Invoke-WebRequest -UseBasicParsing` in Windows PowerShel
 ```powershell
 $streamBody = '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Count from one to three."}]}'
 $stream = Invoke-WebRequest -UseBasicParsing -Method Post `
-  -Uri http://localhost:8000/v1/chat/completions `
+  -Uri "$base/v1/chat/completions" `
   -Headers @{ Authorization = "Bearer $key" } `
   -ContentType 'application/json' `
   -Body $streamBody
@@ -190,7 +217,7 @@ The mock database contains `ORD-1001` (delivered) and `ORD-1002` (refunded). Fir
 
 ```powershell
 $lookup = Invoke-RestMethod -Method Post `
-  -Uri http://localhost:8000/agent/refund `
+  -Uri "$base/agent/refund" `
   -Headers @{ Authorization = "Bearer $key" } `
   -ContentType 'application/json' `
   -Body '{"order_id":"ORD-1001","message":"Check this order and explain its refund status."}'
@@ -202,7 +229,7 @@ Inspect `tool_events` for `get_order`. To request a mock refund explicitly:
 
 ```powershell
 $refund = Invoke-RestMethod -Method Post `
-  -Uri http://localhost:8000/agent/refund `
+  -Uri "$base/agent/refund" `
   -Headers @{ Authorization = "Bearer $key" } `
   -ContentType 'application/json' `
   -Body '{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}'
@@ -225,26 +252,28 @@ Create a new prompt version, then queue an evaluation across both providers:
 
 ```powershell
 $version = Invoke-RestMethod -Method Post `
-  -Uri http://localhost:8000/api/admin/prompts/refund-agent/versions `
+  -Uri "$base/api/admin/prompts/refund-agent/versions" `
   -Headers @{ Authorization = $admin } `
   -ContentType 'application/json' `
   -Body '{"template":"You are a refund assistant. Use order tools and answer briefly. {question}"}'
 
 $job = Invoke-RestMethod -Method Post `
-  -Uri http://localhost:8000/api/admin/evals/jobs `
+  -Uri "$base/api/admin/evals/jobs" `
   -Headers @{ Authorization = $admin } `
   -ContentType 'application/json' `
   -Body '{"prompt":"refund-agent","dataset":[{"input":"What is the refund status?","expected":"refund"}],"models":["groq","gemini"]}'
 
 do {
   Start-Sleep -Seconds 1
-  $result = Invoke-RestMethod -Uri "http://localhost:8000$($job.status_url)" -Headers @{ Authorization = $admin }
+  $result = Invoke-RestMethod -Uri "$base$($job.status_url)" -Headers @{ Authorization = $admin }
 } while ($result.status -in @("queued", "running"))
 
 $result | ConvertTo-Json -Depth 10
 ```
 
 Expect `completed` and one result per saved prompt version and configured provider. In Compose mode, the eval worker consumes the Redis job. In local mode, the gateway runs the background task itself.
+
+**Current deployment note:** The EC2 demo's eval worker is running but has not consumed queued Redis jobs during deployment checks. Background eval completion is not confirmed on the live instance; use local mode to demonstrate eval results until this is fixed.
 
 ## Admin API and evaluator hooks
 
