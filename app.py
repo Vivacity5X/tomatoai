@@ -37,6 +37,7 @@ BREAKER_TRIP = int(os.getenv("BREAKER_TRIP", "3"))
 BREAKER_RESET = int(os.getenv("BREAKER_RESET_SECONDS", "20"))
 breaker = defaultdict(lambda: {"failures": 0, "opened_at": 0.0})
 key_team_cache = {}
+team_snapshot_cache = {}
 request_windows = defaultdict(deque)
 
 PROVIDERS = {
@@ -119,11 +120,14 @@ def resolve(auth: str | None):
     if not auth or not auth.lower().startswith("bearer "): raise HTTPException(401, "Bearer API key required")
     key = auth.split(None,1)[1]; digest=hash_key(key)
     tid=key_team_cache.get(digest)
+    if tid and tid in team_snapshot_cache:
+        resolved=dict(team_snapshot_cache[tid]);resolved["_key_hash"]=digest;return resolved
     with db() as c:
         row=c.execute("SELECT * FROM teams WHERE id=?",(tid,)).fetchone() if tid else c.execute("SELECT t.* FROM keys k JOIN teams t ON k.team_id=t.id WHERE k.hash=?",(digest,)).fetchone()
         if row and not tid:key_team_cache[digest]=row["id"]
     if row is None and key == os.getenv("ADMIN_TOKEN", ""): return {"id":"demo","rpm":999999,"budget_inr":1e12,"blocked_topics":"[]","policy":"cheapest","spent":0,"tokens":0}
     if not row: raise HTTPException(401,"Invalid API key")
+    team_snapshot_cache[row["id"]]=dict(row)
     resolved=dict(row);resolved["_key_hash"]=digest
     return resolved
 
@@ -293,6 +297,7 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
         c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
         if not chaos_requested:
             c.execute("INSERT OR REPLACE INTO cache(team_id,key,response,created,embedding,scope) VALUES(?,?,?,?,?,?)",(team["id"],key,json.dumps(response),time.time(),json.dumps(cache_embedding) if cache_embedding else None,cache_scope))
+    apply_cached_usage(team["id"],tin+tout,cost)
     log_trace(team["id"],chosen,PROVIDERS[chosen]["model"],tin,tout,cost,latency,False,len(errors)>0,None)
     return response
 
@@ -347,8 +352,8 @@ async def stream_chat(body,team,chaos):
                 finally:
                     latency=(time.perf_counter()-started)*1000
                     cost=cost_of(name,tin,tout)
-                    with db() as c:
-                        c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
+                    await asyncio.to_thread(account_usage,team["id"],tin+tout,cost)
+                    apply_cached_usage(team["id"],tin+tout,cost)
                     log_trace(team["id"],name,p["model"],tin,tout,cost,latency,False,bool(errors),stream_error)
                     await upstream.aclose()
                     if own_client:await client.aclose()
@@ -393,6 +398,14 @@ def log_trace(tid,provider,model,tin,tout,cost,latency,hit,fallback,error):
 def write_trace(trace_id,tid,provider,model,tin,tout,cost,latency,hit,fallback,error,created):
     with db() as c: c.execute("INSERT INTO traces VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(trace_id,tid,provider,model,tin,tout,cost,latency,hit,fallback,error,created))
 
+def account_usage(team_id,tokens,cost):
+    with db() as c:c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tokens,team_id))
+
+def apply_cached_usage(team_id,tokens,cost):
+    snapshot=team_snapshot_cache.get(team_id)
+    if snapshot:
+        snapshot["spent"]+=cost;snapshot["tokens"]+=tokens
+
 @app.get("/api/admin/dashboard")
 async def dashboard(authorization: str|None=Header(None)):
     if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
@@ -434,6 +447,7 @@ def update_team(team_id:str,payload:dict,authorization:str|None=Header(None)):
     with db() as c:
         cur=c.execute(f"UPDATE teams SET {setters} WHERE id=?",(*values,team_id))
         if not cur.rowcount: raise HTTPException(404,"Team not found")
+    team_snapshot_cache.pop(team_id,None)
     return {"id":team_id,"updated":list(changes)}
 
 @app.post("/api/admin/teams/{team_id}/keys")
@@ -465,6 +479,7 @@ def update_policy(team_id: str, payload: dict, authorization: str|None=Header(No
     with db() as c:
         cur=c.execute("UPDATE teams SET policy=? WHERE id=?",(policy,team_id))
         if not cur.rowcount: raise HTTPException(404,"Team not found")
+    team_snapshot_cache.pop(team_id,None)
     return {"id":team_id,"policy":policy}
 
 @app.post("/api/admin/prompts/{name}/versions")
@@ -594,6 +609,7 @@ async def chat_agent_call(team,order_id,question):
             if current and (current["spent"]+cost>current["budget_inr"] or current["tokens"]+tin+tout>current["token_budget"]):
                 raise HTTPException(429,"Team budget exceeded during agent run")
             if current:c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
+        apply_cached_usage(team["id"],tin+tout,cost)
         log_trace(team["id"],provider_used,PROVIDERS[provider_used]["model"],tin,tout,cost,(time.perf_counter()-started)*1000,False,bool(errors),None)
         message=result["choices"][0]["message"]; calls=message.get("tool_calls") or []
         messages.append(message)

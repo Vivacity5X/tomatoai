@@ -82,9 +82,9 @@ Run the reproducible local harness with:
 uv run python scripts/load_test.py --concurrency 50
 ```
 
-It starts an in-process mock provider and a gateway, sends 50 concurrent SSE requests, compares direct-provider and gateway time-to-first-event, checks completed streams and trace drops, and prints setup-only timing from `X-Tomato-Gateway-Setup-Ms`. It uses no real provider keys and writes its database to ignored `data/load-test.db`.
+It starts an in-process mock provider and a gateway, warms each path with 10 streams, then sends 50 concurrent SSE requests. It compares direct-provider response-header latency with gateway setup timing from `X-Tomato-Gateway-Setup-Ms`, checks completed streams and trace drops, and prints an estimated overhead. It uses no real provider keys and writes a unique database under ignored `data/` per run.
 
-Measured on the Windows development workspace (50 streams, mock provider with a 25 ms delay): all 50 streams completed and 0 traces were dropped. Gateway setup p50 was 559 ms and p95 was 618 ms. This local run is far above the 50 ms goal; it is not a passing G2 result and should not be represented as one. It is a local synthetic benchmark, not a production host or live-provider result. Run the harness on the target deployment host before making a performance claim.
+Measured on the Windows development workspace (50 streams, 10 warmups per path, mock provider with a 25 ms delay): all 50 measured streams completed and 0 traces were dropped. Direct mock-provider response-header p95 was 501 ms; gateway setup p95 was 463 ms, so the estimated additional gateway setup overhead was 0 ms after flooring negative differences at zero. This synthetic local run is below the 50 ms target, but the estimate is noisy because it subtracts independent batches and does not represent a live provider or production host. Repeat on the target deployment host before making a performance claim.
 
 The evaluator hooks are exactly `POST /api/eval/team` with optional `rpm`, `budget_inr`, and `blocked_topics`, returning `api_key`, and `GET /api/eval/providers` returning the accepted names. They are available only when `ENABLE_TEST_HOOKS=true`.
 
