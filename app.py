@@ -6,12 +6,14 @@ import hashlib
 import json
 import os
 import re
+import random
 import secrets
 import sqlite3
 import time
 import uuid
 from collections import defaultdict
 from collections import deque
+from difflib import SequenceMatcher
 from jsonschema import ValidationError as SchemaError, validate as validate_schema
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -23,6 +25,10 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+try:
+    from redis.asyncio import Redis
+except ImportError:  # Optional for local single-process mode.
+    Redis=None
 
 load_dotenv()
 app = FastAPI(title="Tomato AI Platform", version="0.1.0")
@@ -36,6 +42,8 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "gemini-embedding-001")
 BREAKER_TRIP = int(os.getenv("BREAKER_TRIP", "3"))
 BREAKER_RESET = int(os.getenv("BREAKER_RESET_SECONDS", "20"))
 breaker = defaultdict(lambda: {"failures": 0, "opened_at": 0.0})
+SHADOW_PROVIDER=os.getenv("SHADOW_PROVIDER","").strip().lower()
+SHADOW_SAMPLE_RATE=max(0.0,min(1.0,float(os.getenv("SHADOW_SAMPLE_RATE","0"))))
 key_team_cache = {}
 team_snapshot_cache = {}
 request_windows = defaultdict(deque)
@@ -64,6 +72,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS prompts(name TEXT,version INTEGER,template TEXT,active INTEGER DEFAULT 0,PRIMARY KEY(name,version));
         CREATE TABLE IF NOT EXISTS eval_runs(id TEXT PRIMARY KEY,name TEXT,result TEXT,created TEXT);
         CREATE TABLE IF NOT EXISTS eval_jobs(id TEXT PRIMARY KEY,name TEXT,status TEXT,payload TEXT,result TEXT,error TEXT,created TEXT,updated TEXT);
+        CREATE TABLE IF NOT EXISTS shadow_reports(id TEXT PRIMARY KEY,team_id TEXT,primary_provider TEXT,candidate_provider TEXT,similarity REAL,primary_latency_ms REAL,candidate_latency_ms REAL,candidate_cost_inr REAL,error TEXT,created TEXT);
+        CREATE TABLE IF NOT EXISTS eval_jobs(id TEXT PRIMARY KEY,name TEXT,status TEXT,payload TEXT,result TEXT,error TEXT,created TEXT,updated TEXT);
         CREATE TABLE IF NOT EXISTS request_windows(team_id TEXT,created REAL);
         CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,customer TEXT,status TEXT,amount REAL);
         """)
@@ -82,17 +92,25 @@ trace_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
 trace_worker_task = None
 trace_dropped = 0
 provider_http_client: httpx.AsyncClient|None = None
+redis_client: Redis|None = None
 
 @app.on_event("startup")
 async def start_trace_worker():
-    global trace_worker_task, provider_http_client
+    global trace_worker_task, provider_http_client, redis_client
     if trace_worker_task is None or trace_worker_task.done(): trace_worker_task=asyncio.create_task(trace_worker())
     if provider_http_client is None:
         provider_http_client=httpx.AsyncClient(limits=httpx.Limits(max_connections=200,max_keepalive_connections=100,keepalive_expiry=30),timeout=35)
+    if os.getenv("REDIS_URL") and redis_client is None:
+        try:
+            redis_client=Redis.from_url(os.getenv("REDIS_URL"),decode_responses=True)
+            await redis_client.ping()
+        except Exception:
+            if redis_client:await redis_client.aclose()
+            redis_client=None
 
 @app.on_event("shutdown")
 async def stop_trace_worker():
-    global trace_worker_task, provider_http_client
+    global trace_worker_task, provider_http_client, redis_client
     if trace_worker_task:
         trace_worker_task.cancel()
         try: await trace_worker_task
@@ -100,11 +118,16 @@ async def stop_trace_worker():
         trace_worker_task=None
     if provider_http_client:
         await provider_http_client.aclose();provider_http_client=None
+    if redis_client:
+        await redis_client.aclose();redis_client=None
 
 async def trace_worker():
     while True:
         item=await trace_queue.get()
-        try: await asyncio.to_thread(write_trace,*item)
+        try:
+            if redis_client: await redis_client.xadd("tomato:traces",{"payload":json.dumps(item)},maxlen=100000,approximate=True)
+            else: await asyncio.to_thread(write_trace,*item)
+        except Exception: await asyncio.to_thread(write_trace,*item)
         finally: trace_queue.task_done()
 
 def now(): return datetime.now(timezone.utc).isoformat()
@@ -300,6 +323,8 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
             c.execute("INSERT OR REPLACE INTO cache(team_id,key,response,created,embedding,scope) VALUES(?,?,?,?,?,?)",(team["id"],key,json.dumps(response),time.time(),json.dumps(cache_embedding) if cache_embedding else None,cache_scope))
     apply_cached_usage(team["id"],tin+tout,cost)
     log_trace(team["id"],chosen,PROVIDERS[chosen]["model"],tin,tout,cost,latency,False,len(errors)>0,None)
+    if SHADOW_PROVIDER in PROVIDERS and SHADOW_PROVIDER!=chosen and PROVIDERS[SHADOW_PROVIDER]["key"] and random.random()<SHADOW_SAMPLE_RATE:
+        asyncio.create_task(shadow_request(team,body,response,chosen,SHADOW_PROVIDER,latency))
     return response
 
 async def stream_chat(body,team,chaos,request_started):
@@ -392,6 +417,33 @@ def filter_sse_frame(lines):
         return "",None,False
     return "data: "+json.dumps(obj,separators=(",",":"))+"\n\n",usage,False
 
+async def shadow_request(team,body,primary_response,primary_provider,candidate_provider,primary_latency):
+    started=time.perf_counter();error=None;candidate_cost=0.0;similarity=0.0
+    try:
+        shadow_body={**body,"stream":False}
+        result=await resilient_call(candidate_provider,shadow_body)
+        candidate_tin,candidate_tout=tokens_of(result);candidate_cost=cost_of(candidate_provider,candidate_tin,candidate_tout)
+        primary_message=(primary_response.get("choices") or [{}])[0].get("message") or {}
+        candidate_message=(result.get("choices") or [{}])[0].get("message") or {}
+        left=primary_message.get("content") or json.dumps(primary_message.get("tool_calls") or [],sort_keys=True)
+        right=candidate_message.get("content") or json.dumps(candidate_message.get("tool_calls") or [],sort_keys=True)
+        similarity=SequenceMatcher(None,str(left).strip().lower(),str(right).strip().lower()).ratio()
+        await asyncio.to_thread(account_usage,team["id"],candidate_tin+candidate_tout,candidate_cost)
+        apply_cached_usage(team["id"],candidate_tin+candidate_tout,candidate_cost)
+        log_trace(team["id"],candidate_provider,"shadow:"+PROVIDERS[candidate_provider]["model"],candidate_tin,candidate_tout,candidate_cost,(time.perf_counter()-started)*1000,False,False,None)
+    except Exception as e:error=type(e).__name__
+    report=(uuid.uuid4().hex,team["id"],primary_provider,candidate_provider,similarity,primary_latency,(time.perf_counter()-started)*1000,candidate_cost,error,now())
+    await asyncio.to_thread(write_shadow_report,*report)
+
+def write_shadow_report(report_id,team_id,primary,candidate,similarity,primary_latency,candidate_latency,cost,error,created):
+    with db() as c:c.execute("INSERT INTO shadow_reports VALUES(?,?,?,?,?,?,?,?,?,?)",(report_id,team_id,primary,candidate,similarity,primary_latency,candidate_latency,cost,error,created))
+
+@app.get("/api/admin/shadow-report")
+def shadow_report(authorization:str|None=Header(None)):
+    if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""):raise HTTPException(401,"Admin token required")
+    with db() as c:rows=[dict(r) for r in c.execute("SELECT * FROM shadow_reports ORDER BY created DESC LIMIT 500")]
+    return {"candidate":SHADOW_PROVIDER or None,"sample_rate":SHADOW_SAMPLE_RATE,"runs":rows}
+
 def log_trace(tid,provider,model,tin,tout,cost,latency,hit,fallback,error):
     global trace_dropped
     item=(uuid.uuid4().hex,tid,provider,model,tin,tout,cost,latency,int(hit),int(fallback),error,now())
@@ -399,7 +451,7 @@ def log_trace(tid,provider,model,tin,tout,cost,latency,hit,fallback,error):
     except asyncio.QueueFull: trace_dropped+=1
 
 def write_trace(trace_id,tid,provider,model,tin,tout,cost,latency,hit,fallback,error,created):
-    with db() as c: c.execute("INSERT INTO traces VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(trace_id,tid,provider,model,tin,tout,cost,latency,hit,fallback,error,created))
+    with db() as c: c.execute("INSERT OR IGNORE INTO traces VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(trace_id,tid,provider,model,tin,tout,cost,latency,hit,fallback,error,created))
 
 def account_usage(team_id,tokens,cost):
     with db() as c:c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tokens,team_id))
@@ -413,6 +465,10 @@ def apply_cached_usage(team_id,tokens,cost):
 async def dashboard(authorization: str|None=Header(None)):
     if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
     await trace_queue.join()
+    if redis_client:
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline and await redis_client.xlen("tomato:traces"):
+            await asyncio.sleep(.02)
     with db() as c:
         teams=[dict(r) for r in c.execute("SELECT id,name,rpm,budget_inr,spent,tokens,token_budget,policy FROM teams")]
         traces=[dict(r) for r in c.execute("SELECT * FROM traces ORDER BY created DESC LIMIT 500")]
@@ -536,7 +592,10 @@ async def start_eval_job(payload:dict,authorization:str|None=Header(None)):
     if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
     job_id=uuid.uuid4().hex; name=str(payload.get("prompt","refund-agent"))
     with db() as c:c.execute("INSERT INTO eval_jobs VALUES(?,?,? ,?,NULL,NULL,?,?)",(job_id,name,"queued",json.dumps(payload),now(),now()))
-    asyncio.create_task(run_eval_job(job_id,payload))
+    if redis_client:
+        try:await redis_client.xadd("tomato:eval-jobs",{"job_id":job_id,"payload":json.dumps(payload)})
+        except Exception:asyncio.create_task(run_eval_job(job_id,payload))
+    else:asyncio.create_task(run_eval_job(job_id,payload))
     return {"id":job_id,"status":"queued","status_url":f"/api/admin/evals/jobs/{job_id}"}
 
 async def run_eval_job(job_id,payload):

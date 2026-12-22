@@ -3,6 +3,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
+COPY static ./static
+COPY scripts ./scripts
 RUN useradd --create-home tomato && mkdir -p /app/data && chown -R tomato:tomato /app
 USER tomato
 EXPOSE 8000

@@ -1,6 +1,6 @@
 # Tomato AI Platform
 
-I built Tomato as an internal LLM gateway for product teams. Teams use one OpenAI-compatible API while the gateway owns provider selection, fallback, privacy filtering, usage traces, budgets, prompt versions, and evaluation runs. This repository is a runnable single-process reference implementation; its HTTP boundary and tables make the data plane, control plane, and background work easy to split as traffic grows.
+I built Tomato as an internal LLM gateway for product teams. Teams use one OpenAI-compatible API while the gateway owns provider selection, fallback, privacy filtering, usage traces, budgets, prompt versions, and evaluation runs. Local development can run as one process. Docker Compose runs the gateway, Redis, a trace worker, and an eval worker as separate services.
 
 ## Run locally
 
@@ -20,7 +20,13 @@ uv run uvicorn app:app --reload
 
 If you prefer to activate the environment first, run `\.venv\Scripts\Activate.ps1` and then use `uvicorn app:app --reload`.
 
-Or run `docker build -t tomato-ai .` and `docker run --env-file .env -p 8000:8000 -v tomato-data:/app/data tomato-ai`.
+For separate gateway, queue, trace-worker, and eval-worker services, start the Compose stack:
+
+```powershell
+docker compose up --build
+```
+
+Stop it with `docker compose down`; named volumes keep Redis AOF data and the SQLite file. To discard local platform data, use `docker compose down -v`.
 
 The server is at `http://localhost:8000`; the interactive API reference is `/docs`, the admin control plane is `/admin`, and `/health` reports which provider keys are configured. The control plane can create teams, adjust RPM/token/INR budgets and route policy, issue one-time keys, revoke keys, create/promote prompts, run evals, and inspect traces. Set a strong `ADMIN_TOKEN` and keep `.env` private. I do not commit credentials.
 
@@ -72,6 +78,7 @@ All `/api/admin/*` endpoints require `Authorization: Bearer $ADMIN_TOKEN`.
 | `POST /api/admin/evals/jobs` | Start a background eval and return a job status URL |
 | `GET /api/admin/evals/jobs/{id}` | Poll a background eval job |
 | `GET /api/admin/evals` | List saved eval runs |
+| `GET /api/admin/shadow-report` | Sampled candidate comparison results |
 | `POST /agent/refund` | Run the refund agent with `{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}` |
 
 ## 50-stream load check
@@ -84,7 +91,7 @@ uv run python scripts/load_test.py --concurrency 50
 
 It starts an in-process mock provider and a gateway, warms each path with 10 streams, then sends 50 concurrent SSE requests. The gateway reports `X-Tomato-Gateway-Pre-Provider-Ms`, measured from request handling through auth, validation, redaction, and routing up to the outbound provider call; this excludes provider processing. The harness also reports direct-provider and end-to-end timings, completed streams, and trace drops. It uses no real provider keys and writes a unique database under ignored `data/` per run.
 
-Measured on the Windows development workspace (50 streams, 10 warmups per path, mock provider with a 25 ms delay): all 50 measured streams completed and 0 traces were dropped. The gateway's pre-provider processing p95 was 232 ms, above the 50 ms goal. This local synthetic run therefore does not pass G2; repeat on the target deployment host after further profiling before making a performance claim.
+Measured on the Windows development workspace (50 streams, 10 warmups per path, mock provider with a 25 ms delay): all 50 measured streams completed, 0 traces were dropped, and one sampled shadow comparison completed. The latest gateway pre-provider processing p95 was 295 ms, above the 50 ms goal. This local synthetic run therefore does not pass G2; repeat on the target deployment host after further profiling before making a performance claim.
 
 The evaluator hooks are exactly `POST /api/eval/team` with optional `rpm`, `budget_inr`, and `blocked_topics`, returning `api_key`, and `GET /api/eval/providers` returning the accepted names. They are available only when `ENABLE_TEST_HOOKS=true`.
 
@@ -96,8 +103,10 @@ The SSE proxy parses provider event frames, removes reasoning-only deltas before
 
 ## Design notes and limits
 
-The hot path ends after the provider response is validated, accounting is updated, and the trace is queued. Eval jobs run in background tasks in the gateway process; they are not durable across process restarts. The async trace queue, RPM window, key/team cache, and circuit breaker are also in process; queued traces can be lost if the process exits and breaker/limit state is not shared across replicas. A production multi-replica deployment should split the control plane and eval runner into services, use a durable queue, and use shared Redis state for breakers, key/team lookups, and distributed limits. Semantic cache entries live in SQLite and embeddings are fetched from Gemini; this is suitable for a local reference deployment rather than high-volume vector search. Provider-reported usage drives cost accounting when present; some providers may omit usage on streamed responses. The streaming path supports provider SSE and tools passthrough, but it does not retry after response bytes have begun. Shadow traffic is not implemented.
+The hot path ends after the provider response is validated, accounting is updated, and the trace is queued. In Compose mode, traces and eval jobs go through persistent Redis Streams and separate workers; local mode uses in-process queues. Team settings, keys, usage, reports, and traces remain in SQLite on a shared local volume. RPM windows and circuit breakers are in process, so multiple gateway replicas do not yet coordinate these controls. Redis queues persist with AOF, while SQLite remains a reference store rather than a production database for high write volume. Semantic cache entries live in SQLite and embeddings are fetched from Gemini; this is suitable for a local reference deployment rather than high-volume vector search. Provider-reported usage drives cost accounting when present; some providers may omit usage on streamed responses. The streaming path supports provider SSE and tools passthrough, but it does not retry after response bytes have begun.
+
+Shadow traffic is opt-in for non-streaming requests. Set `SHADOW_PROVIDER` to the candidate provider name and `SHADOW_SAMPLE_RATE` to a value from `0` to `1`. Sampled candidate calls run in the background, never replace the user response, and write similarity, latency, estimated cost, provider names, and errors to `/api/admin/shadow-report`. Candidate spend is included in team accounting. The comparison uses normalized text/tool-call string similarity, not a task-specific quality judge.
 
 ## Configuration
 
-See `.env.example` for provider model names, prices, latency/quality route hints, cache TTL/threshold, test hook flag, and database path. `GROQ_API_KEY` and `GEMINI_API_KEY` are secrets; rotate any key that has been pasted into a public or shared channel. The configured prices are dollars per million tokens, converted using `USD_INR`.
+See `.env.example` for provider model names, prices, latency/quality route hints, cache TTL/threshold, test hook flag, database path, optional Redis URL, and shadow candidate/sample rate. `GROQ_CHAT_URL` and `GEMINI_CHAT_URL` can point to OpenAI-compatible endpoints for local tests. `GROQ_API_KEY` and `GEMINI_API_KEY` are secrets; rotate any key that has been pasted into a public or shared channel. The configured prices are dollars per million tokens, converted using `USD_INR`.

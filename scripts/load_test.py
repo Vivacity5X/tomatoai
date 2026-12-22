@@ -67,13 +67,13 @@ async def batch(url,count,headers):
         return await asyncio.gather(*(one() for _ in range(count)))
 
 async def main(count):
-    os.environ.update({"ENABLE_TEST_HOOKS":"true","ADMIN_TOKEN":"local-load-test-token","GROQ_API_KEY":"local-mock-key","GROQ_CHAT_URL":"http://127.0.0.1:8091/v1/chat/completions","GROQ_MODEL":"mock-chat","GEMINI_API_KEY":"","DATABASE_PATH":f"data/load-test-{uuid.uuid4().hex[:8]}.db"})
+    os.environ.update({"ENABLE_TEST_HOOKS":"true","ADMIN_TOKEN":"local-load-test-token","GROQ_API_KEY":"local-mock-key","GROQ_CHAT_URL":"http://127.0.0.1:8091/v1/chat/completions","GROQ_MODEL":"mock-chat","GEMINI_API_KEY":"local-mock-key","GEMINI_CHAT_URL":"http://127.0.0.1:8091/v1/chat/completions","SHADOW_PROVIDER":"gemini","SHADOW_SAMPLE_RATE":"1","DATABASE_PATH":f"data/load-test-{uuid.uuid4().hex[:8]}.db"})
     mock_server,mock_thread=serve(mock,8091)
     from app import app
     gateway,gateway_thread=serve(app,8092)
     admin={"Authorization":"Bearer local-load-test-token"}
     async with httpx.AsyncClient(timeout=30) as client:
-        team=(await client.post("http://127.0.0.1:8092/api/eval/team",headers=admin,json={"name":"load-test","rpm":count+10,"budget_inr":10000,"token_budget":1000000})).json()
+        team=(await client.post("http://127.0.0.1:8092/api/eval/team",headers=admin,json={"name":"load-test","rpm":count+20,"budget_inr":10000,"token_budget":1000000})).json()
     team_headers={"Authorization":"Bearer "+team["api_key"]}
     warmup=min(10,count)
     await asyncio.gather(batch("http://127.0.0.1:8091/v1/chat/completions",warmup,{}),batch("http://127.0.0.1:8092/v1/chat/completions",warmup,team_headers))
@@ -82,8 +82,13 @@ async def main(count):
     direct_ttft=[x[0] for x in direct];gateway_ttft=[x[0] for x in through];gateway_setup=[x[2] for x in through];direct_headers=[x[3] for x in direct];gateway_pre=[x[4] for x in through]
     overhead=percentile(gateway_pre,.95)
     async with httpx.AsyncClient(timeout=30) as client:
+        await client.post("http://127.0.0.1:8092/v1/chat/completions",headers=team_headers,json={"model":"auto","messages":[{"role":"system","content":"Benchmark shadow route"},{"role":"user","content":"Compare this hidden candidate response."}]})
+        for _ in range(100):
+            shadow=(await client.get("http://127.0.0.1:8092/api/admin/shadow-report",headers=admin)).json()
+            if shadow["runs"]:break
+            await asyncio.sleep(.02)
         dashboard=(await client.get("http://127.0.0.1:8092/api/admin/dashboard",headers=admin)).json()
-    report={"concurrency":count,"warmup_streams_per_path":warmup,"provider_delay_ms":PROVIDER_DELAY*1000,"direct_provider_headers_p95_ms":round(percentile(direct_headers,.95),2),"direct_provider_ttft_p50_ms":round(percentile(direct_ttft,.5),2),"direct_provider_ttft_p95_ms":round(percentile(direct_ttft,.95),2),"gateway_ttft_p50_ms":round(percentile(gateway_ttft,.5),2),"gateway_ttft_p95_ms":round(percentile(gateway_ttft,.95),2),"gateway_pre_provider_p50_ms":round(percentile(gateway_pre,.5),2),"gateway_pre_provider_p95_ms":round(percentile(gateway_pre,.95),2),"gateway_setup_p50_ms":round(percentile(gateway_setup,.5),2),"gateway_setup_p95_ms":round(percentile(gateway_setup,.95),2),"estimated_gateway_overhead_p95_ms":round(overhead,2),"streams_completed":sum(x[1]>0 for x in through),"dashboard_trace_count":dashboard["metrics"]["requests"],"trace_dropped":dashboard["metrics"]["trace_dropped"],"provider":"local mock; not a live-provider benchmark"}
+    report={"concurrency":count,"warmup_streams_per_path":warmup,"provider_delay_ms":PROVIDER_DELAY*1000,"direct_provider_headers_p95_ms":round(percentile(direct_headers,.95),2),"direct_provider_ttft_p50_ms":round(percentile(direct_ttft,.5),2),"direct_provider_ttft_p95_ms":round(percentile(direct_ttft,.95),2),"gateway_ttft_p50_ms":round(percentile(gateway_ttft,.5),2),"gateway_ttft_p95_ms":round(percentile(gateway_ttft,.95),2),"gateway_pre_provider_p50_ms":round(percentile(gateway_pre,.5),2),"gateway_pre_provider_p95_ms":round(percentile(gateway_pre,.95),2),"gateway_setup_p50_ms":round(percentile(gateway_setup,.5),2),"gateway_setup_p95_ms":round(percentile(gateway_setup,.95),2),"estimated_gateway_overhead_p95_ms":round(overhead,2),"streams_completed":sum(x[1]>0 for x in through),"dashboard_trace_count":dashboard["metrics"]["requests"],"trace_dropped":dashboard["metrics"]["trace_dropped"],"shadow_comparisons":len(shadow["runs"]),"provider":"local mock; not a live-provider benchmark"}
     print(json.dumps(report,indent=2))
     gateway.should_exit=True;mock_server.should_exit=True
     gateway_thread.join(timeout=2);mock_thread.join(timeout=2)
