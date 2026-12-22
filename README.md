@@ -43,7 +43,7 @@ The gateway accepts OpenAI chat message, tool, and stream fields and replaces in
 
 ### Phase 2 — Team controls and safety
 
-Teams receive independent bearer keys, a requests-per-minute allowance, blocked-topic terms, and an INR spend ceiling. Phone, email, Aadhaar-like number, and PAN-like identifier patterns are redacted from user text before provider calls. Per-team prompt versions can be added and promoted without changing the gateway deployment. Requests can ask for JSON Schema output; the gateway validates the returned JSON and makes one repair attempt.
+Teams receive independent bearer keys, a requests-per-minute allowance, token and INR spend ceilings, blocked-topic terms, and a configurable routing policy (`cheapest`, `fastest`, or `quality`). Phone, email, Aadhaar-like number, and PAN-like identifier patterns are redacted from user text before provider calls. Retryable provider errors (429, 5xx, and network/timeouts) receive up to three attempts with exponential backoff; repeated failures open an in-process circuit breaker and route to another provider. Per-team prompt versions can be added and promoted without changing the gateway deployment. Requests can ask for JSON Schema output; the gateway validates the returned JSON and makes one repair attempt.
 
 ### Phase 3 — Traces, cache, evals, and admin
 
@@ -60,6 +60,7 @@ All `/api/admin/*` endpoints require `Authorization: Bearer $ADMIN_TOKEN`.
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/admin/teams` | Create a team and return its one-time API key |
+| `PATCH /api/admin/teams/{team_id}/policy` | Change routing policy using `{"policy":"fastest"}` |
 | `GET /api/admin/dashboard` | Teams, traces, latency, errors, spend, and cache metrics |
 | `GET /api/admin/prompts/{name}` | List prompt versions |
 | `POST /api/admin/prompts/{name}/versions` | Add a version with `{"template":"... {question}"}` |
@@ -71,7 +72,7 @@ The evaluator hooks are exactly `POST /api/eval/team` with optional `rpm`, `budg
 
 ## Design notes and limits
 
-The hot path ends after the provider response is validated, accounting is updated, and the trace is written. In this reference build, SQLite trace writes are synchronous. A production deployment should enqueue redacted trace events to a durable queue and write them asynchronously to a trace store. The current cache is exact-match and team-isolated; semantic reuse needs a real embedding index, threshold calibration, and retrieval tests before it can be enabled safely. Provider-reported usage drives cost accounting when present; some providers may omit usage on streamed responses, so streaming usage is not yet fully accounted. The streaming path supports provider SSE and tools passthrough, but it does not retry after response bytes have begun. The RPM guard is a SQLite fixed window, suitable for a local demo rather than multi-replica coordination. Circuit breaker state, Redis-backed distributed limits, team-specific editable route policies, load-test results, shadow traffic, and a truly tool-executing agent are follow-up production work.
+The hot path ends after the provider response is validated, accounting is updated, and the trace is written. In this reference build, SQLite trace writes and RPM accounting are synchronous, and the circuit breaker is in process. A production deployment should enqueue redacted trace events to a durable queue, and use shared Redis state for breakers and distributed limits. The current cache is exact-match and team-isolated; semantic reuse needs a real embedding index, threshold calibration, and retrieval tests before it can be enabled safely. Provider-reported usage drives cost accounting when present; some providers may omit usage on streamed responses, so streaming usage is not yet fully accounted. The streaming path supports provider SSE and tools passthrough, but it does not retry after response bytes have begun. Load-test results, shadow traffic, and a truly tool-executing agent are follow-up production work.
 
 ## Configuration
 

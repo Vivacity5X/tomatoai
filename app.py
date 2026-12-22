@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+from collections import defaultdict
 from jsonschema import ValidationError as SchemaError, validate as validate_schema
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -29,6 +30,9 @@ TEST_HOOKS = os.getenv("ENABLE_TEST_HOOKS", "false").lower() == "true"
 USD_INR = float(os.getenv("USD_INR", "90"))
 THRESHOLD = float(os.getenv("CACHE_THRESHOLD", ".95"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "300"))
+BREAKER_TRIP = int(os.getenv("BREAKER_TRIP", "3"))
+BREAKER_RESET = int(os.getenv("BREAKER_RESET_SECONDS", "20"))
+breaker = defaultdict(lambda: {"failures": 0, "opened_at": 0.0})
 
 PROVIDERS = {
     "groq": {"key": os.getenv("GROQ_API_KEY", ""), "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), "url": "https://api.groq.com/openai/v1/chat/completions", "in": float(os.getenv("GROQ_USD_IN", ".17")), "out": float(os.getenv("GROQ_USD_OUT", ".36")), "latency": float(os.getenv("GROQ_LATENCY", ".5")), "quality": float(os.getenv("GROQ_QUALITY", "1"))},
@@ -47,7 +51,7 @@ def db():
 def init_db():
     with db() as c:
         c.executescript("""
-        CREATE TABLE IF NOT EXISTS teams(id TEXT PRIMARY KEY,name TEXT,rpm INTEGER DEFAULT 60,budget_inr REAL DEFAULT 10000,blocked_topics TEXT DEFAULT '[]',policy TEXT DEFAULT 'cheapest',spent REAL DEFAULT 0,tokens INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS teams(id TEXT PRIMARY KEY,name TEXT,rpm INTEGER DEFAULT 60,budget_inr REAL DEFAULT 10000,blocked_topics TEXT DEFAULT '[]',policy TEXT DEFAULT 'cheapest',spent REAL DEFAULT 0,tokens INTEGER DEFAULT 0,token_budget INTEGER DEFAULT 5000000);
         CREATE TABLE IF NOT EXISTS keys(hash TEXT PRIMARY KEY,team_id TEXT,created TEXT);
         CREATE TABLE IF NOT EXISTS traces(id TEXT PRIMARY KEY,team_id TEXT,provider TEXT,model TEXT,input_tokens INTEGER,output_tokens INTEGER,cost_inr REAL,latency_ms REAL,cache_hit INTEGER,fallback INTEGER,error TEXT,created TEXT);
         CREATE TABLE IF NOT EXISTS cache(team_id TEXT,key TEXT,response TEXT,created REAL,PRIMARY KEY(team_id,key));
@@ -56,6 +60,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS request_windows(team_id TEXT,created REAL);
         CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,customer TEXT,status TEXT,amount REAL);
         """)
+        cols={r[1] for r in c.execute("PRAGMA table_info(teams)")}
+        if "token_budget" not in cols: c.execute("ALTER TABLE teams ADD COLUMN token_budget INTEGER DEFAULT 5000000")
         c.execute("INSERT OR IGNORE INTO teams(id,name) VALUES('demo','Tomato demo team')")
         c.execute("INSERT OR IGNORE INTO orders VALUES('ORD-1001','Asha','delivered',1299)")
         c.execute("INSERT OR IGNORE INTO orders VALUES('ORD-1002','Ravi','refunded',799)")
@@ -92,9 +98,33 @@ async def provider_call(provider: str, body: dict, timeout=35):
     headers={"Authorization":f"Bearer {p['key']}","Content-Type":"application/json"}
     data={**body,"model":p["model"]}
     async with httpx.AsyncClient(timeout=timeout) as client:
-        r=await client.post(p["url"],headers=headers,json=data)
-        r.raise_for_status()
-        return r.json()
+        last_error = None
+        for attempt in range(3):
+            try:
+                r=await client.post(p["url"],headers=headers,json=data)
+                if r.status_code == 429 or r.status_code >= 500:
+                    r.raise_for_status()
+                r.raise_for_status()
+                breaker[provider] = {"failures": 0, "opened_at": 0.0}
+                return r.json()
+            except (httpx.RequestError, httpx.HTTPStatusError) as e:
+                last_error = e
+                retryable = not isinstance(e, httpx.HTTPStatusError) or e.response.status_code == 429 or e.response.status_code >= 500
+                if not retryable or attempt == 2: break
+                await asyncio.sleep(.15 * (2 ** attempt))
+        breaker[provider]["failures"] += 1
+        if breaker[provider]["failures"] >= BREAKER_TRIP:
+            breaker[provider]["opened_at"] = time.time()
+        raise last_error
+
+async def resilient_call(provider: str, body: dict):
+    state = breaker[provider]
+    if state["opened_at"] and time.time() - state["opened_at"] < BREAKER_RESET:
+        raise RuntimeError("provider circuit is open")
+    if state["opened_at"]:
+        # One probe after the cool-down. Success closes the breaker in provider_call.
+        state["opened_at"] = 0.0
+    return await provider_call(provider, body)
 
 def tokens_of(resp):
     u=resp.get("usage") or {}; return int(u.get("prompt_tokens",0)),int(u.get("completion_tokens",0))
@@ -104,6 +134,7 @@ class TeamIn(BaseModel):
     name: str = "New team"
     rpm: int = Field(60,ge=1)
     budget_inr: float = Field(10000,gt=0)
+    token_budget: int = Field(5000000,gt=0)
     blocked_topics: list[str] = []
 
 @app.get("/health")
@@ -114,7 +145,7 @@ def create_eval_team(spec: TeamIn = TeamIn()):
     if not TEST_HOOKS: raise HTTPException(404,"Not found")
     tid="team_"+uuid.uuid4().hex[:12]; key="tomato_"+secrets.token_urlsafe(28)
     with db() as c:
-        c.execute("INSERT INTO teams(id,name,rpm,budget_inr,blocked_topics) VALUES(?,?,?,?,?)",(tid,spec.name,spec.rpm,spec.budget_inr,json.dumps(spec.blocked_topics)))
+        c.execute("INSERT INTO teams(id,name,rpm,budget_inr,blocked_topics,token_budget) VALUES(?,?,?,?,?,?)",(tid,spec.name,spec.rpm,spec.budget_inr,json.dumps(spec.blocked_topics),spec.token_budget))
         c.execute("INSERT INTO keys VALUES(?,?,?)",(hash_key(key),tid,now()))
     return {"api_key":key}
 
@@ -127,6 +158,8 @@ def eval_providers():
 async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chaos: str|None=Header(None)):
     team=resolve(authorization); body=await req.json(); messages=body.get("messages")
     if not isinstance(messages,list) or not messages: raise HTTPException(400,"messages must be a non-empty array")
+    if team["spent"] >= team["budget_inr"]: raise HTTPException(429,"Team INR budget exceeded")
+    if team.get("tokens",0) >= team.get("token_budget",5000000): raise HTTPException(429,"Team token budget exceeded")
     text=" ".join(str(m.get("content", "")) for m in messages if isinstance(m,dict))
     blocked=json.loads(team["blocked_topics"] or "[]")
     if any(str(term).lower() in text.lower() for term in blocked): raise HTTPException(400,"Request blocked by team topic policy")
@@ -145,23 +178,26 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
     if body.get("stream"):
         return await stream_chat(body,team,x_tomato_chaos)
     key=hashlib.sha256((team["id"]+json.dumps(cleaned,sort_keys=True)+str(body.get("tools"))+str(body.get("response_format"))).encode()).hexdigest()
-    with db() as c:
-        hit=c.execute("SELECT response,created FROM cache WHERE team_id=? AND key=?",(team["id"],key)).fetchone()
-        if hit and time.time()-hit["created"]<CACHE_TTL:
-            result=json.loads(hit["response"]); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
+    chaos_requested=bool(x_tomato_chaos and x_tomato_chaos.startswith("fail-provider="))
+    if not chaos_requested:
+        with db() as c:
+            hit=c.execute("SELECT response,created FROM cache WHERE team_id=? AND key=?",(team["id"],key)).fetchone()
+            if hit and time.time()-hit["created"]<CACHE_TTL:
+                result=json.loads(hit["response"]); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
     routes=pick(team["policy"]); chaos=(x_tomato_chaos or "").replace("fail-provider=","").strip()
     if chaos in routes: routes.remove(chaos); routes.append(chaos)
     errors=[]; start=time.perf_counter(); response=None; chosen=None
     for i,name in enumerate(routes):
         if name==chaos: errors.append(f"{name}: chaos hook"); continue
         try:
-            response=await provider_call(name,body); chosen=name; break
+            response=await resilient_call(name,body); chosen=name; break
         except Exception as e: errors.append(f"{name}: {type(e).__name__}")
     latency=(time.perf_counter()-start)*1000
     if response is None:
         log_trace(team["id"],"none",body.get("model","auto"),0,0,0,latency,False,True,";".join(errors))
         raise HTTPException(502,"All configured providers failed",headers={"X-Tomato-Route-Errors":str(errors)})
     tin,tout=tokens_of(response); cost=cost_of(chosen,tin,tout)
+    if team.get("tokens",0)+tin+tout>team.get("token_budget",5000000): raise HTTPException(429,"Team token budget exceeded")
     schema=(body.get("response_format") or {}).get("json_schema",{}).get("schema")
     if schema:
         try: validate_schema(json.loads(response["choices"][0]["message"]["content"]),schema)
@@ -176,7 +212,7 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
     if team["spent"]+cost>team["budget_inr"]: raise HTTPException(429,"Team INR budget exceeded")
     with db() as c:
         c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
-        c.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?,?)",(team["id"],key,json.dumps(response),time.time()))
+        if not chaos_requested: c.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?,?)",(team["id"],key,json.dumps(response),time.time()))
     log_trace(team["id"],chosen,PROVIDERS[chosen]["model"],tin,tout,cost,latency,False,len(errors)>0,None)
     return response
 
@@ -185,15 +221,21 @@ async def stream_chat(body,team,chaos):
     if failed in routes: routes.remove(failed); routes.append(failed)
     for name in routes:
         if name==failed: continue
+        client=httpx.AsyncClient(timeout=None)
         try:
             p=PROVIDERS[name]; headers={"Authorization":f"Bearer {p['key']}","Content-Type":"application/json"}
+            upstream=await client.send(client.build_request("POST",p["url"],headers=headers,json={**body,"model":p["model"]}),stream=True)
+            upstream.raise_for_status()
             async def generate():
-                async with httpx.AsyncClient(timeout=None) as client:
-                    async with client.stream("POST",p["url"],headers=headers,json={**body,"model":p["model"]}) as r:
-                        r.raise_for_status()
-                        async for chunk in r.aiter_bytes(): yield chunk
+                try:
+                    async for chunk in upstream.aiter_bytes(): yield chunk
+                finally:
+                    await upstream.aclose()
+                    await client.aclose()
             return StreamingResponse(generate(),media_type="text/event-stream",headers={"X-Tomato-Provider":name,"Cache-Control":"no-cache"})
-        except Exception: continue
+        except Exception:
+            await client.aclose()
+            continue
     raise HTTPException(502,"All configured providers failed")
 
 def log_trace(tid,provider,model,tin,tout,cost,latency,hit,fallback,error):
@@ -203,7 +245,7 @@ def log_trace(tid,provider,model,tin,tout,cost,latency,hit,fallback,error):
 def dashboard(authorization: str|None=Header(None)):
     if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
     with db() as c:
-        teams=[dict(r) for r in c.execute("SELECT id,name,rpm,budget_inr,spent,tokens,policy FROM teams")]
+        teams=[dict(r) for r in c.execute("SELECT id,name,rpm,budget_inr,spent,tokens,token_budget,policy FROM teams")]
         traces=[dict(r) for r in c.execute("SELECT * FROM traces ORDER BY created DESC LIMIT 500")]
     lats=sorted(t["latency_ms"] for t in traces if t["provider"]!="cache")
     def pct(q): return lats[min(len(lats)-1,int((len(lats)-1)*q))] if lats else 0
@@ -218,9 +260,19 @@ def admin_team(spec:TeamIn,authorization:str|None=Header(None)):
     if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
     tid="team_"+uuid.uuid4().hex[:12]; key="tomato_"+secrets.token_urlsafe(28)
     with db() as c:
-        c.execute("INSERT INTO teams(id,name,rpm,budget_inr,blocked_topics) VALUES(?,?,?,?,?)",(tid,spec.name,spec.rpm,spec.budget_inr,json.dumps(spec.blocked_topics)))
+        c.execute("INSERT INTO teams(id,name,rpm,budget_inr,blocked_topics,token_budget) VALUES(?,?,?,?,?,?)",(tid,spec.name,spec.rpm,spec.budget_inr,json.dumps(spec.blocked_topics),spec.token_budget))
         c.execute("INSERT INTO keys VALUES(?,?,?)",(hash_key(key),tid,now()))
     return {"id":tid,"api_key":key}
+
+@app.patch("/api/admin/teams/{team_id}/policy")
+def update_policy(team_id: str, payload: dict, authorization: str|None=Header(None)):
+    if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
+    policy=payload.get("policy")
+    if policy not in ("cheapest","fastest","quality"): raise HTTPException(400,"policy must be cheapest, fastest, or quality")
+    with db() as c:
+        cur=c.execute("UPDATE teams SET policy=? WHERE id=?",(policy,team_id))
+        if not cur.rowcount: raise HTTPException(404,"Team not found")
+    return {"id":team_id,"policy":policy}
 
 @app.post("/api/admin/prompts/{name}/versions")
 def save_prompt(name:str,payload:dict,authorization:str|None=Header(None)):
@@ -289,7 +341,7 @@ async def chat_agent_call(team,question):
     body={"messages":[{"role":"user","content":redact(question)}],"temperature":.2}
     for provider in routes:
         try:
-            result=await provider_call(provider,body); tin,tout=tokens_of(result); cost=cost_of(provider,tin,tout)
+            result=await resilient_call(provider,body); tin,tout=tokens_of(result); cost=cost_of(provider,tin,tout)
             with db() as c:c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
             log_trace(team["id"],provider,PROVIDERS[provider]["model"],tin,tout,cost,(time.perf_counter()-start)*1000,False,bool(errors),None)
             return result["choices"][0]["message"]["content"]
