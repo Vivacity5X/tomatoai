@@ -179,7 +179,7 @@ async def provider_call(provider: str, body: dict, timeout=35):
                     r.raise_for_status()
                 r.raise_for_status()
                 breaker[provider] = {"failures": 0, "opened_at": 0.0}
-                return r.json()
+                return strip_internal_reasoning(r.json())
             except (httpx.RequestError, httpx.HTTPStatusError) as e:
                 last_error = e
                 retryable = not isinstance(e, httpx.HTTPStatusError) or e.response.status_code == 429 or e.response.status_code >= 500
@@ -203,6 +203,21 @@ async def resilient_call(provider: str, body: dict):
 
 def tokens_of(resp):
     u=resp.get("usage") or {}; return int(u.get("prompt_tokens",0)),int(u.get("completion_tokens",0))
+
+def strip_internal_reasoning(response):
+    """Remove private provider reasoning from OpenAI-compatible responses."""
+    if not isinstance(response,dict): return response
+    for choice in response.get("choices",[]):
+        if not isinstance(choice,dict): continue
+        for field in ("message","delta"):
+            part=choice.get(field)
+            if not isinstance(part,dict): continue
+            for private_field in ("reasoning","reasoning_content","analysis"):
+                part.pop(private_field,None)
+            if part.get("channel") in ("analysis","reasoning"):
+                part.pop("channel",None)
+    return response
+
 def cost_of(name, tin,tout): return ((tin*PROVIDERS[name]["in"]+tout*PROVIDERS[name]["out"])/1_000_000)*USD_INR
 
 async def embed_text(text: str):
@@ -274,7 +289,7 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
         with db() as c:
             hit=c.execute("SELECT response,created FROM cache WHERE team_id=? AND key=?",(team["id"],key)).fetchone()
             if hit and time.time()-hit["created"]<CACHE_TTL:
-                result=json.loads(hit["response"]); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
+                result=strip_internal_reasoning(json.loads(hit["response"])); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
         # Semantic matches are limited to simple single-turn text requests. Tools,
         # schemas, multimodal inputs and conversation history require exact matches.
         cacheable=(not body.get("tools") and not body.get("response_format") and len(cleaned)==1 and cleaned[0].get("role")=="user" and isinstance(cleaned[0].get("content"),str))
@@ -287,7 +302,7 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
                         rows=c.execute("SELECT response,created,embedding FROM cache WHERE team_id=? AND scope=? AND embedding IS NOT NULL",(team["id"],cache_scope)).fetchall()
                     for row in rows:
                         if time.time()-row["created"]<=CACHE_TTL and cosine(cache_embedding,json.loads(row["embedding"]))>=THRESHOLD:
-                            result=json.loads(row["response"]); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
+                            result=strip_internal_reasoning(json.loads(row["response"])); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
             except Exception:
                 cache_embedding=None
     routes=pick(team["policy"]); chaos=(x_tomato_chaos or "").replace("fail-provider=","").strip()
