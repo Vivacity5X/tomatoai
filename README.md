@@ -1,112 +1,244 @@
 # Tomato AI Platform
 
-I built Tomato as an internal LLM gateway for product teams. Teams use one OpenAI-compatible API while the gateway owns provider selection, fallback, privacy filtering, usage traces, budgets, prompt versions, and evaluation runs. Local development can run as one process. Docker Compose runs the gateway, Redis, a trace worker, and an eval worker as separate services.
+I built Tomato AI as a shared LLM gateway for product teams. It gives teams one OpenAI-compatible API for multiple providers, with team keys, routing, fallback, privacy filters, usage controls, prompt versions, evals, traces, and a refund-agent example.
 
-## Run locally
+## The problem
 
-Use Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). From the repository directory, create the environment and install the dependencies:
+Tomato’s product teams call model providers directly. That makes outages disruptive, spend hard to predict, prompt changes difficult to audit, and customer information easy to leak into logs. Each team also has to build its own provider integrations and retry behavior.
+
+Tomato AI puts those controls behind one API. Teams send a chat request to the gateway; the gateway selects a provider according to team policy, applies guardrails, accounts for usage, and records a trace. Teams can change budgets and routing policy without changing their integration.
+
+## What Tomato AI can do
+
+- Accept OpenAI-shaped chat requests, including SSE streaming and tool-call payloads.
+- Route `model: "auto"` using a team’s `cheapest`, `fastest`, or `quality` policy.
+- Call Groq and Gemini, retry provider failures, fall back to another provider, and honor `X-Tomato-Chaos: fail-provider=<name>`.
+- Authenticate teams with bearer keys and enforce per-key RPM plus team token and INR budgets.
+- Redact phone, email, Aadhaar-like, and PAN-like values before sending user text to a provider.
+- Block configured topics and validate JSON-schema responses with one repair attempt.
+- Cache eligible single-turn requests using Gemini embeddings, a similarity threshold, TTL, and per-team isolation. Exact matching is used for requests with tools, schemas, or conversation history.
+- Version and promote prompts, run model comparisons, and inspect request traces and team spend.
+- Run a refund agent with tools against a mock orders database.
+- Optionally sample non-streaming requests to a candidate provider and inspect a comparison report.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Teams[Product teams] -->|OpenAI-compatible API| Gateway[FastAPI gateway]
+  Admin[Admin UI] --> Gateway
+  Agent[Refund agent] --> Gateway
+  Gateway -->|route, retry, fallback| Providers[Groq and Gemini]
+  Gateway -->|trace events and eval jobs| Redis[(Redis Streams with AOF)]
+  Redis --> TraceWorker[Trace worker]
+  Redis --> EvalWorker[Eval worker]
+  Gateway --> Store[(SQLite control data)]
+  TraceWorker --> Store
+  EvalWorker --> Store
+  Gateway --> Orders[(Mock orders table)]
+```
+
+Docker Compose runs four services: the gateway, Redis, a trace worker, and an eval worker. Redis Streams persist queued trace and eval jobs with AOF. The services share the SQLite data volume in this reference deployment. Running the gateway directly with `uvicorn` uses in-process queues instead of Redis workers.
+
+## Run locally with uv
+
+Use Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). In PowerShell, from the repository folder:
 
 ```powershell
 uv venv
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 Copy-Item .env.example .env
+notepad .env
 ```
 
-Edit `.env` and add your provider credentials. Then start the server:
+In `.env`, set a private `ADMIN_TOKEN`, add your Groq and Gemini keys, and set `ENABLE_TEST_HOOKS=true` for the evaluator test hooks. Keep `.env` out of Git. Rotate any credential that has been pasted into a shared channel.
+
+Start the local single-process gateway:
 
 ```powershell
 uv run uvicorn app:app --reload
 ```
 
-If you prefer to activate the environment first, run `\.venv\Scripts\Activate.ps1` and then use `uvicorn app:app --reload`.
+Open [http://localhost:8000/docs](http://localhost:8000/docs) for the API and [http://localhost:8000/admin](http://localhost:8000/admin) for the control plane. `/health` shows which provider integrations are configured.
 
-For separate gateway, queue, trace-worker, and eval-worker services, start the Compose stack:
+## Run the multi-service stack
 
-```powershell
-docker compose up --build
-```
-
-Stop it with `docker compose down`; named volumes keep Redis AOF data and the SQLite file. To discard local platform data, use `docker compose down -v`.
-
-The server is at `http://localhost:8000`; the interactive API reference is `/docs`, the admin control plane is `/admin`, and `/health` reports which provider keys are configured. The control plane can create teams, adjust RPM/token/INR budgets and route policy, issue one-time keys, revoke keys, create/promote prompts, run evals, and inspect traces. Set a strong `ADMIN_TOKEN` and keep `.env` private. I do not commit credentials.
-
-## Gateway use
-
-Set `ENABLE_TEST_HOOKS=true` to expose the evaluator hooks. They remain off by default. The provider names accepted by the chaos header are `groq` and `gemini`.
+With Docker Compose installed and `.env` configured:
 
 ```powershell
-$team = Invoke-RestMethod -Method Post http://localhost:8000/api/eval/team -ContentType 'application/json' -Body '{"name":"support","rpm":60,"budget_inr":1000,"blocked_topics":[]}'
-Invoke-RestMethod -Method Post http://localhost:8000/v1/chat/completions -Headers @{Authorization="Bearer $($team.api_key)"} -ContentType 'application/json' -Body '{"model":"auto","messages":[{"role":"user","content":"Summarize a refund policy"}]}'
+docker compose up --build -d
+docker compose ps
+docker compose logs -f gateway trace-worker eval-worker
 ```
 
-The gateway accepts OpenAI chat message, tool, and stream fields and replaces incoming model names with the configured provider model. `X-Tomato-Chaos: fail-provider=groq` excludes Groq for that request and tries the other configured provider. If a provider is not configured, it is not a usable route. `model: auto` uses the team policy (`cheapest`, `fastest`, or `quality`).
+Stop the services with:
 
-## Implementation phases
+```powershell
+docker compose down
+```
 
-### Phase 1 — Gateway and provider resilience
+Named volumes retain Redis and SQLite data. `docker compose down -v` removes those volumes and their local data.
 
-`POST /v1/chat/completions` supports OpenAI-compatible chat payloads, tools passthrough, and SSE streaming. Groq and Gemini share the same gateway contract. The route order follows each team's policy, and request failures fall through to the next provider. The required chaos hook exercises that route. Provider calls have a finite timeout; the gateway returns a clear 502 when every configured provider fails.
+## Try the gateway
 
-### Phase 2 — Team controls and safety
+Create a team through the test hook. The returned API key is shown once, so keep it in your current shell:
 
-Teams receive independent bearer keys, a requests-per-minute allowance, token and INR spend ceilings, blocked-topic terms, and a configurable routing policy (`cheapest`, `fastest`, or `quality`). Phone, email, Aadhaar-like number, and PAN-like identifier patterns are redacted from user text before provider calls. Retryable provider errors (429, 5xx, and network/timeouts) receive up to three attempts with exponential backoff; repeated failures open an in-process circuit breaker and route to another provider. Per-team prompt versions can be added and promoted without changing the gateway deployment. Requests can ask for JSON Schema output; the gateway validates the returned JSON and makes one repair attempt.
+```powershell
+$team = Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/eval/team `
+  -ContentType 'application/json' `
+  -Body '{"name":"support-demo","rpm":60,"budget_inr":1000,"blocked_topics":[]}'
 
-### Phase 3 — Traces, semantic cache, evals, and admin
+$key = $team.api_key
+```
 
-The gateway submits traces to a bounded in-process async queue, whose worker writes them to SQLite off the request path. The admin dashboard waits for queued writes before reading, then exposes team spend, request counts, errors, cache hit rate, dropped trace count, and p50/p95 latency at `/api/admin/dashboard`. `/admin` provides forms to create teams, change limits and policies, issue/revoke keys, manage prompt versions, and run evals. When Gemini credentials are configured, the cache embeds eligible single-turn user prompts with `EMBED_MODEL`, then compares cosine similarity against unexpired entries scoped to the team, routing policy, and generation settings. The configured `CACHE_THRESHOLD` and `CACHE_TTL` control reuse. Tools, schema-constrained requests, and multi-turn conversations use exact matching only. If embeddings are unavailable, the gateway safely falls back to exact matching. `/api/admin/evals/jobs` queues a dataset comparison in a background task; poll `/api/admin/evals/jobs/{id}` for prompt-version and provider results. `/api/admin/evals/run` remains available for a synchronous run.
+Send an OpenAI-compatible chat request:
 
-### Phase 4 — Refund reference agent and deployment
+```powershell
+$body = '{"model":"auto","messages":[{"role":"user","content":"Summarize the refund policy briefly."}]}'
 
-`POST /agent/refund` runs a tool-calling refund agent over the seeded mock orders database. The model can call `get_order` and `request_refund`; refund mutations are restricted to the order in the request and require an explicit customer refund request. The agent loads the currently promoted `refund-agent` prompt and routes each model turn through the gateway's provider fallback, budget accounting, and trace pipeline. Tool results are returned in `tool_events` and model-call traces appear in the admin dashboard. A Dockerfile provides a minimal container deployment. The admin endpoint and evaluator hooks are intended for a trusted internal network until proper identity, TLS termination, persistent production storage, and operational controls are added.
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/v1/chat/completions `
+  -Headers @{ Authorization = "Bearer $key" } `
+  -ContentType 'application/json' `
+  -Body $body
+```
 
-## Control plane API
+To force Groq to be treated as failed for one request and check fallback:
 
-All `/api/admin/*` endpoints require `Authorization: Bearer $ADMIN_TOKEN`.
+```powershell
+$body = '{"model":"auto","messages":[{"role":"user","content":"Unique chaos check 48291. Reply with one word."}]}'
 
-| Endpoint | Purpose |
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/v1/chat/completions `
+  -Headers @{
+    Authorization = "Bearer $key"
+    "X-Tomato-Chaos" = "fail-provider=groq"
+  } `
+  -ContentType 'application/json' `
+  -Body $body
+```
+
+The unique prompt avoids an earlier cache entry. The returned `model` should be Gemini when both providers are configured.
+
+For SSE streaming, use `Invoke-WebRequest -UseBasicParsing` in Windows PowerShell:
+
+```powershell
+$streamBody = '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Count from one to three."}]}'
+$stream = Invoke-WebRequest -UseBasicParsing -Method Post `
+  -Uri http://localhost:8000/v1/chat/completions `
+  -Headers @{ Authorization = "Bearer $key" } `
+  -ContentType 'application/json' `
+  -Body $streamBody
+
+$stream.StatusCode
+$stream.Content
+```
+
+Expect HTTP 200, `data:` chunks, and a final `data: [DONE]`.
+
+## Try the refund agent
+
+The mock database contains `ORD-1001` (delivered) and `ORD-1002` (refunded). First ask for a lookup:
+
+```powershell
+$lookup = Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/agent/refund `
+  -Headers @{ Authorization = "Bearer $key" } `
+  -ContentType 'application/json' `
+  -Body '{"order_id":"ORD-1001","message":"Check this order and explain its refund status."}'
+
+$lookup | ConvertTo-Json -Depth 10
+```
+
+Inspect `tool_events` for `get_order`. To request a mock refund explicitly:
+
+```powershell
+$refund = Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/agent/refund `
+  -Headers @{ Authorization = "Bearer $key" } `
+  -ContentType 'application/json' `
+  -Body '{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}'
+
+$refund.tool_events | ConvertTo-Json -Depth 10
+$refund.resolution
+```
+
+Refund actions are limited to the submitted order ID and require an explicit customer request. Agent model calls and usage appear in the admin traces.
+
+## Run a background prompt evaluation
+
+Set the admin token in PowerShell to the value in `.env`:
+
+```powershell
+$admin = "Bearer YOUR_ADMIN_TOKEN"
+```
+
+Create a new prompt version, then queue an evaluation across both providers:
+
+```powershell
+$version = Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/admin/prompts/refund-agent/versions `
+  -Headers @{ Authorization = $admin } `
+  -ContentType 'application/json' `
+  -Body '{"template":"You are a refund assistant. Use order tools and answer briefly. {question}"}'
+
+$job = Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/admin/evals/jobs `
+  -Headers @{ Authorization = $admin } `
+  -ContentType 'application/json' `
+  -Body '{"prompt":"refund-agent","dataset":[{"input":"What is the refund status?","expected":"refund"}],"models":["groq","gemini"]}'
+
+do {
+  Start-Sleep -Seconds 1
+  $result = Invoke-RestMethod -Uri "http://localhost:8000$($job.status_url)" -Headers @{ Authorization = $admin }
+} while ($result.status -in @("queued", "running"))
+
+$result | ConvertTo-Json -Depth 10
+```
+
+Expect `completed` and one result per saved prompt version and configured provider. In Compose mode, the eval worker consumes the Redis job. In local mode, the gateway runs the background task itself.
+
+## Admin API and evaluator hooks
+
+The admin UI at `/admin` can create teams; change RPM, token and INR budgets, and routing policy; issue and revoke API keys; save and promote prompts; run evals; and view traces and shadow reports. Admin API endpoints require `Authorization: Bearer $ADMIN_TOKEN`.
+
+The automated-test hooks keep their required contract and are enabled only when `ENABLE_TEST_HOOKS=true`:
+
+| Endpoint | Behavior |
 |---|---|
-| `POST /api/admin/teams` | Create a team and return its one-time API key |
-| `PATCH /api/admin/teams/{team_id}` | Update name, RPM, INR budget, token budget, or blocked topics |
-| `POST /api/admin/teams/{team_id}/keys` | Issue a one-time team key |
-| `DELETE /api/admin/teams/{team_id}/keys` | Revoke a supplied team key |
-| `PATCH /api/admin/teams/{team_id}/policy` | Change routing policy using `{"policy":"fastest"}` |
-| `GET /api/admin/dashboard` | Teams, traces, latency, errors, spend, and cache metrics |
-| `GET /api/admin/prompts/{name}` | List prompt versions |
-| `POST /api/admin/prompts/{name}/versions` | Add a version with `{"template":"... {question}"}` |
-| `POST /api/admin/prompts/{name}/promote/{version}` | Promote a prompt without a deploy |
-| `POST /api/admin/evals/run` | Compare versions with `{"prompt":"refund-agent","dataset":[{"input":"...","expected":"..."}],"models":["groq","gemini"]}` |
-| `POST /api/admin/evals/jobs` | Start a background eval and return a job status URL |
-| `GET /api/admin/evals/jobs/{id}` | Poll a background eval job |
-| `GET /api/admin/evals` | List saved eval runs |
-| `GET /api/admin/shadow-report` | Sampled candidate comparison results |
-| `POST /agent/refund` | Run the refund agent with `{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}` |
+| `POST /api/eval/team` | Accepts optional `rpm`, `budget_inr`, and `blocked_topics`; returns `{"api_key":"..."}` |
+| `GET /api/eval/providers` | Returns provider names accepted by the chaos header |
+| `POST /v1/chat/completions` with `model: "auto"` | Routes using the team’s policy |
 
-## 50-stream load check
+Other useful endpoints include `GET /api/admin/dashboard`, `GET /api/admin/prompts/{name}`, `POST /api/admin/prompts/{name}/promote/{version}`, `GET /api/admin/evals/jobs/{id}`, and `GET /api/admin/shadow-report`.
 
-Run the reproducible local harness with:
+## Shadow traffic
+
+Shadowing is off by default. Set `SHADOW_PROVIDER` to `groq` or `gemini` and set `SHADOW_SAMPLE_RATE` from `0` to `1`. Sampled non-streaming requests call the candidate in the background; the candidate response does not replace the user response. Compare similarity, latency, and estimated candidate cost at `/api/admin/shadow-report`. The similarity score is a basic normalized text/tool-call comparison, not a task-specific quality evaluation.
+
+## Tests and load check
+
+Run the core unit checks:
+
+```powershell
+uv run python -m unittest discover -s tests
+```
+
+Run the local 50-stream harness:
 
 ```powershell
 uv run python scripts/load_test.py --concurrency 50
 ```
 
-It starts an in-process mock provider and a gateway, warms each path with 10 streams, then sends 50 concurrent SSE requests. The gateway reports `X-Tomato-Gateway-Pre-Provider-Ms`, measured from request handling through auth, validation, redaction, and routing up to the outbound provider call; this excludes provider processing. The harness also reports direct-provider and end-to-end timings, completed streams, and trace drops. It uses no real provider keys and writes a unique database under ignored `data/` per run.
+The harness uses an in-process mock provider with a 25 ms delay, warms each path with 10 streams, and uses no provider credentials. On the Windows development workspace, the latest run completed all 50 measured streams, dropped 0 traces, and recorded 1 shadow comparison. Gateway pre-provider processing p95 was **295 ms**, which does **not** meet the 50 ms target. Repeat the benchmark on the target deployment host before making a performance claim.
 
-Measured on the Windows development workspace (50 streams, 10 warmups per path, mock provider with a 25 ms delay): all 50 measured streams completed, 0 traces were dropped, and one sampled shadow comparison completed. The latest gateway pre-provider processing p95 was 295 ms, above the 50 ms goal. This local synthetic run therefore does not pass G2; repeat on the target deployment host after further profiling before making a performance claim.
+## Design limits
 
-The evaluator hooks are exactly `POST /api/eval/team` with optional `rpm`, `budget_inr`, and `blocked_topics`, returning `api_key`, and `GET /api/eval/providers` returning the accepted names. They are available only when `ENABLE_TEST_HOOKS=true`.
-
-To try the agent with a team key, submit a lookup first: `{"order_id":"ORD-1001","message":"Check this order and explain the refund status."}`. Then try an explicit request: `{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}`. The first call should use `get_order`; the second may call `request_refund` and changes only the local demo row. Inspect returned `tool_events` and `/api/admin/dashboard` traces.
-
-### Phase 5 — Stream accounting and response hygiene
-
-The SSE proxy parses provider event frames, removes reasoning-only deltas before forwarding, preserves content and tool-call deltas, reads final provider usage when available, updates team spend/token totals, and queues a trace when the stream ends. If a client disconnects or the stream errors, the partial usage (when supplied) is still recorded with an error marker. Since usage often arrives only at stream completion, a streamed request can cross a budget ceiling before the gateway knows the final provider token count; later requests are blocked using the updated totals.
-
-## Design notes and limits
-
-The hot path ends after the provider response is validated, accounting is updated, and the trace is queued. In Compose mode, traces and eval jobs go through persistent Redis Streams and separate workers; local mode uses in-process queues. Team settings, keys, usage, reports, and traces remain in SQLite on a shared local volume. RPM windows and circuit breakers are in process, so multiple gateway replicas do not yet coordinate these controls. Redis queues persist with AOF, while SQLite remains a reference store rather than a production database for high write volume. Semantic cache entries live in SQLite and embeddings are fetched from Gemini; this is suitable for a local reference deployment rather than high-volume vector search. Provider-reported usage drives cost accounting when present; some providers may omit usage on streamed responses. The streaming path supports provider SSE and tools passthrough, but it does not retry after response bytes have begun.
-
-Shadow traffic is opt-in for non-streaming requests. Set `SHADOW_PROVIDER` to the candidate provider name and `SHADOW_SAMPLE_RATE` to a value from `0` to `1`. Sampled candidate calls run in the background, never replace the user response, and write similarity, latency, estimated cost, provider names, and errors to `/api/admin/shadow-report`. Candidate spend is included in team accounting. The comparison uses normalized text/tool-call string similarity, not a task-specific quality judge.
-
-## Configuration
-
-See `.env.example` for provider model names, prices, latency/quality route hints, cache TTL/threshold, test hook flag, database path, optional Redis URL, and shadow candidate/sample rate. `GROQ_CHAT_URL` and `GEMINI_CHAT_URL` can point to OpenAI-compatible endpoints for local tests. `GROQ_API_KEY` and `GEMINI_API_KEY` are secrets; rotate any key that has been pasted into a public or shared channel. The configured prices are dollars per million tokens, converted using `USD_INR`.
+- Redis Streams and separate trace/eval workers are enabled in Compose mode. The local `uvicorn` mode uses in-process queues.
+- Redis queue data uses AOF persistence. Team, key, usage, trace, and report data still use SQLite; this is a reference deployment, not a high-write production database.
+- RPM windows, provider circuit breakers, and team snapshots are in process. Multiple gateway replicas do not share this state yet.
+- Stream usage is accounted when the provider includes it. Since usage may arrive only at stream completion, a stream can cross a budget before the gateway knows its final usage. Later requests are blocked using updated totals.
+- Provider retries and fallback can happen before an SSE response starts. The gateway cannot safely switch providers after it has sent response bytes.
+- Shadow comparison is currently limited to non-streaming requests.
+- The local 50-stream benchmark currently misses the under-50 ms p95 goal.
