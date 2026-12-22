@@ -11,6 +11,7 @@ import sqlite3
 import time
 import uuid
 from collections import defaultdict
+from collections import deque
 from jsonschema import ValidationError as SchemaError, validate as validate_schema
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 load_dotenv()
@@ -34,10 +36,12 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "gemini-embedding-001")
 BREAKER_TRIP = int(os.getenv("BREAKER_TRIP", "3"))
 BREAKER_RESET = int(os.getenv("BREAKER_RESET_SECONDS", "20"))
 breaker = defaultdict(lambda: {"failures": 0, "opened_at": 0.0})
+key_team_cache = {}
+request_windows = defaultdict(deque)
 
 PROVIDERS = {
-    "groq": {"key": os.getenv("GROQ_API_KEY", ""), "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), "url": "https://api.groq.com/openai/v1/chat/completions", "in": float(os.getenv("GROQ_USD_IN", ".17")), "out": float(os.getenv("GROQ_USD_OUT", ".36")), "latency": float(os.getenv("GROQ_LATENCY", ".5")), "quality": float(os.getenv("GROQ_QUALITY", "1"))},
-    "gemini": {"key": os.getenv("GEMINI_API_KEY", ""), "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"), "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "in": float(os.getenv("GEMINI_USD_IN", ".30")), "out": float(os.getenv("GEMINI_USD_OUT", "2.50")), "latency": float(os.getenv("GEMINI_LATENCY", "1")), "quality": float(os.getenv("GEMINI_QUALITY", "2"))},
+    "groq": {"key": os.getenv("GROQ_API_KEY", ""), "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), "url": os.getenv("GROQ_CHAT_URL") or "https://api.groq.com/openai/v1/chat/completions", "in": float(os.getenv("GROQ_USD_IN", ".17")), "out": float(os.getenv("GROQ_USD_OUT", ".36")), "latency": float(os.getenv("GROQ_LATENCY", ".5")), "quality": float(os.getenv("GROQ_QUALITY", "1"))},
+    "gemini": {"key": os.getenv("GEMINI_API_KEY", ""), "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"), "url": os.getenv("GEMINI_CHAT_URL") or "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "in": float(os.getenv("GEMINI_USD_IN", ".30")), "out": float(os.getenv("GEMINI_USD_OUT", "2.50")), "latency": float(os.getenv("GEMINI_LATENCY", "1")), "quality": float(os.getenv("GEMINI_QUALITY", "2"))},
 }
 
 @contextmanager
@@ -58,6 +62,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS cache(team_id TEXT,key TEXT,response TEXT,created REAL,PRIMARY KEY(team_id,key));
         CREATE TABLE IF NOT EXISTS prompts(name TEXT,version INTEGER,template TEXT,active INTEGER DEFAULT 0,PRIMARY KEY(name,version));
         CREATE TABLE IF NOT EXISTS eval_runs(id TEXT PRIMARY KEY,name TEXT,result TEXT,created TEXT);
+        CREATE TABLE IF NOT EXISTS eval_jobs(id TEXT PRIMARY KEY,name TEXT,status TEXT,payload TEXT,result TEXT,error TEXT,created TEXT,updated TEXT);
         CREATE TABLE IF NOT EXISTS request_windows(team_id TEXT,created REAL);
         CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,customer TEXT,status TEXT,amount REAL);
         """)
@@ -75,20 +80,25 @@ init_db()
 trace_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
 trace_worker_task = None
 trace_dropped = 0
+provider_http_client: httpx.AsyncClient|None = None
 
 @app.on_event("startup")
 async def start_trace_worker():
-    global trace_worker_task
+    global trace_worker_task, provider_http_client
     if trace_worker_task is None or trace_worker_task.done(): trace_worker_task=asyncio.create_task(trace_worker())
+    if provider_http_client is None:
+        provider_http_client=httpx.AsyncClient(limits=httpx.Limits(max_connections=200,max_keepalive_connections=100,keepalive_expiry=30),timeout=35)
 
 @app.on_event("shutdown")
 async def stop_trace_worker():
-    global trace_worker_task
+    global trace_worker_task, provider_http_client
     if trace_worker_task:
         trace_worker_task.cancel()
         try: await trace_worker_task
         except asyncio.CancelledError: pass
         trace_worker_task=None
+    if provider_http_client:
+        await provider_http_client.aclose();provider_http_client=None
 
 async def trace_worker():
     while True:
@@ -107,11 +117,15 @@ def redact(s: str) -> str:
 
 def resolve(auth: str | None):
     if not auth or not auth.lower().startswith("bearer "): raise HTTPException(401, "Bearer API key required")
-    key = auth.split(None,1)[1]
-    with db() as c: row = c.execute("SELECT t.* FROM keys k JOIN teams t ON k.team_id=t.id WHERE k.hash=?",(hash_key(key),)).fetchone()
+    key = auth.split(None,1)[1]; digest=hash_key(key)
+    tid=key_team_cache.get(digest)
+    with db() as c:
+        row=c.execute("SELECT * FROM teams WHERE id=?",(tid,)).fetchone() if tid else c.execute("SELECT t.* FROM keys k JOIN teams t ON k.team_id=t.id WHERE k.hash=?",(digest,)).fetchone()
+        if row and not tid:key_team_cache[digest]=row["id"]
     if row is None and key == os.getenv("ADMIN_TOKEN", ""): return {"id":"demo","rpm":999999,"budget_inr":1e12,"blocked_topics":"[]","policy":"cheapest","spent":0,"tokens":0}
     if not row: raise HTTPException(401,"Invalid API key")
-    return dict(row)
+    resolved=dict(row);resolved["_key_hash"]=digest
+    return resolved
 
 def pick(policy: str):
     names = [n for n,p in PROVIDERS.items() if p["key"]]
@@ -125,7 +139,11 @@ async def provider_call(provider: str, body: dict, timeout=35):
     p=PROVIDERS[provider]
     headers={"Authorization":f"Bearer {p['key']}","Content-Type":"application/json"}
     data={**body,"model":p["model"]}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    client=provider_http_client
+    if client is None:
+      client=httpx.AsyncClient(timeout=timeout);own_client=True
+    else: own_client=False
+    try:
         last_error = None
         for attempt in range(3):
             try:
@@ -144,6 +162,8 @@ async def provider_call(provider: str, body: dict, timeout=35):
         if breaker[provider]["failures"] >= BREAKER_TRIP:
             breaker[provider]["opened_at"] = time.time()
         raise last_error
+    finally:
+        if own_client: await client.aclose()
 
 async def resilient_call(provider: str, body: dict):
     state = breaker[provider]
@@ -212,11 +232,11 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
         elif isinstance(copy.get("content"),list): copy["content"]=[{**x,"text":redact(x["text"])} if isinstance(x,dict) and isinstance(x.get("text"),str) else x for x in copy["content"]]
         cleaned.append(copy)
     body["messages"]=cleaned
-    with db() as c:
-        c.execute("DELETE FROM request_windows WHERE created<?",(time.time()-60,))
-        count=c.execute("SELECT COUNT(*) FROM request_windows WHERE team_id=?",(team["id"],)).fetchone()[0]
-        if count>=team["rpm"]: raise HTTPException(429,"Team requests-per-minute limit exceeded")
-        c.execute("INSERT INTO request_windows VALUES(?,?)",(team["id"],time.time()))
+    rate_key=team.get("_key_hash") or team["id"]
+    now_sec=time.monotonic(); window=request_windows[rate_key]
+    while window and now_sec-window[0]>=60:window.popleft()
+    if len(window)>=team["rpm"]: raise HTTPException(429,"Team requests-per-minute limit exceeded")
+    window.append(now_sec)
     if body.get("stream"):
         return await stream_chat(body,team,x_tomato_chaos)
     key=hashlib.sha256((team["id"]+json.dumps(cleaned,sort_keys=True)+str(body.get("tools"))+str(body.get("response_format"))).encode()).hexdigest()
@@ -263,9 +283,10 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
             # One repair attempt. Reuse the successful route and require schema-only JSON.
             repair={"messages":cleaned+[{"role":"user","content":"Repair your previous answer to valid JSON matching this schema. Return JSON only: "+json.dumps(schema)}],"temperature":0}
             try:
-                fixed=await provider_call(chosen,repair)
+                fixed=await resilient_call(chosen,repair)
                 validate_schema(json.loads(fixed["choices"][0]["message"]["content"]),schema)
-                response=fixed; tin,tout=tokens_of(fixed); cost=cost_of(chosen,tin,tout)
+                repair_in,repair_out=tokens_of(fixed)
+                response=fixed; tin+=repair_in;tout+=repair_out;cost=cost_of(chosen,tin,tout)
             except Exception: raise HTTPException(502,"Provider response did not match the requested JSON schema")
     if team["spent"]+cost>team["budget_inr"]: raise HTTPException(429,"Team INR budget exceeded")
     with db() as c:
@@ -281,12 +302,27 @@ async def stream_chat(body,team,chaos):
     errors=[]
     for name in routes:
         if name==failed: errors.append("chaos hook"); continue
-        client=httpx.AsyncClient(timeout=None)
+        state=breaker[name]
+        if state["opened_at"] and time.time()-state["opened_at"]<BREAKER_RESET:
+            errors.append(name+": circuit open");continue
+        if state["opened_at"]:state["opened_at"]=0.0
+        client=provider_http_client
+        own_client=client is None
+        if own_client:client=httpx.AsyncClient(timeout=None)
         started=time.perf_counter()
         try:
             p=PROVIDERS[name]; headers={"Authorization":f"Bearer {p['key']}","Content-Type":"application/json"}
-            upstream=await client.send(client.build_request("POST",p["url"],headers=headers,json={**body,"model":p["model"]}),stream=True)
-            upstream.raise_for_status()
+            upstream=None
+            for attempt in range(3):
+                try:
+                    upstream=await client.send(client.build_request("POST",p["url"],headers=headers,json={**body,"model":p["model"]}),stream=True)
+                    upstream.raise_for_status();break
+                except (httpx.RequestError,httpx.HTTPStatusError) as e:
+                    if upstream is not None:await upstream.aclose();upstream=None
+                    retryable=not isinstance(e,httpx.HTTPStatusError) or e.response.status_code==429 or e.response.status_code>=500
+                    if not retryable or attempt==2:raise
+                    await asyncio.sleep(.15*(2**attempt))
+            breaker[name]={"failures":0,"opened_at":0.0}
             async def generate():
                 tin=tout=0; frame=[]; stream_error=None
                 try:
@@ -315,11 +351,14 @@ async def stream_chat(body,team,chaos):
                         c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
                     log_trace(team["id"],name,p["model"],tin,tout,cost,latency,False,bool(errors),stream_error)
                     await upstream.aclose()
-                    await client.aclose()
-            return StreamingResponse(generate(),media_type="text/event-stream",headers={"X-Tomato-Provider":name,"Cache-Control":"no-cache"})
+                    if own_client:await client.aclose()
+            setup_ms=(time.perf_counter()-started)*1000
+            return StreamingResponse(generate(),media_type="text/event-stream",headers={"X-Tomato-Provider":name,"X-Tomato-Gateway-Setup-Ms":f"{setup_ms:.3f}","Cache-Control":"no-cache"})
         except Exception as e:
+            breaker[name]["failures"]+=1
+            if breaker[name]["failures"]>=BREAKER_TRIP:breaker[name]["opened_at"]=time.time()
             errors.append(type(e).__name__)
-            await client.aclose()
+            if own_client:await client.aclose()
             continue
     raise HTTPException(502,"All configured providers failed",headers={"X-Tomato-Route-Errors":str(errors)})
 
@@ -367,7 +406,7 @@ async def dashboard(authorization: str|None=Header(None)):
 
 @app.get("/admin", response_class=__import__("fastapi").responses.HTMLResponse)
 def admin_page():
-    return """<!doctype html><html><meta name='viewport' content='width=device-width'><title>Tomato AI · Admin</title><style>body{font:15px system-ui;max-width:1100px;margin:40px auto;padding:0 20px;background:#fbf8f2;color:#27251f}h1{color:#c7472c}.card{background:white;border:1px solid #e5ded3;border-radius:12px;padding:18px;margin:16px 0}input,button{padding:10px;border:1px solid #ccc;border-radius:7px}button{background:#c7472c;color:white;cursor:pointer}pre{white-space:pre-wrap}</style><h1>Tomato AI Platform</h1><p>Control plane · request metrics and team spend</p><div class='card'><input id='token' type='password' placeholder='Admin token'><button onclick='load()'>Load dashboard</button></div><div id='out'></div><script>async function load(){let r=await fetch('/api/admin/dashboard',{headers:{Authorization:'Bearer '+document.querySelector('#token').value}});let d=await r.json();document.querySelector('#out').innerHTML='<div class=card><h2>Metrics</h2><pre>'+JSON.stringify(d.metrics,null,2)+'</pre></div><div class=card><h2>Teams</h2><pre>'+JSON.stringify(d.teams,null,2)+'</pre></div><div class=card><h2>Recent traces</h2><pre>'+JSON.stringify(d.traces,null,2)+'</pre></div>'}</script></html>"""
+    return FileResponse(os.path.join(os.path.dirname(__file__),"static","admin.html"))
 
 @app.post("/api/admin/teams")
 def admin_team(spec:TeamIn,authorization:str|None=Header(None)):
@@ -377,6 +416,46 @@ def admin_team(spec:TeamIn,authorization:str|None=Header(None)):
         c.execute("INSERT INTO teams(id,name,rpm,budget_inr,blocked_topics,token_budget) VALUES(?,?,?,?,?,?)",(tid,spec.name,spec.rpm,spec.budget_inr,json.dumps(spec.blocked_topics),spec.token_budget))
         c.execute("INSERT INTO keys VALUES(?,?,?)",(hash_key(key),tid,now()))
     return {"id":tid,"api_key":key}
+
+@app.patch("/api/admin/teams/{team_id}")
+def update_team(team_id:str,payload:dict,authorization:str|None=Header(None)):
+    if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
+    allowed={"name","rpm","budget_inr","token_budget","blocked_topics"}
+    changes={k:v for k,v in payload.items() if k in allowed}
+    if not changes: raise HTTPException(400,"No supported team fields supplied")
+    if "rpm" in changes and (not isinstance(changes["rpm"],int) or changes["rpm"]<1): raise HTTPException(400,"rpm must be a positive integer")
+    if "budget_inr" in changes and float(changes["budget_inr"])<=0: raise HTTPException(400,"budget_inr must be positive")
+    if "token_budget" in changes and int(changes["token_budget"])<=0: raise HTTPException(400,"token_budget must be positive")
+    if "blocked_topics" in changes:
+        if not isinstance(changes["blocked_topics"],list): raise HTTPException(400,"blocked_topics must be an array")
+        changes["blocked_topics"]=json.dumps(changes["blocked_topics"])
+    setters=", ".join(f"{key}=?" for key in changes)
+    values=[float(v) if k=="budget_inr" else v for k,v in changes.items()]
+    with db() as c:
+        cur=c.execute(f"UPDATE teams SET {setters} WHERE id=?",(*values,team_id))
+        if not cur.rowcount: raise HTTPException(404,"Team not found")
+    return {"id":team_id,"updated":list(changes)}
+
+@app.post("/api/admin/teams/{team_id}/keys")
+def issue_team_key(team_id:str,authorization:str|None=Header(None)):
+    if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
+    key="tomato_"+secrets.token_urlsafe(28)
+    with db() as c:
+        if not c.execute("SELECT 1 FROM teams WHERE id=?",(team_id,)).fetchone(): raise HTTPException(404,"Team not found")
+        c.execute("INSERT INTO keys VALUES(?,?,?)",(hash_key(key),team_id,now()))
+    return {"api_key":key,"message":"Store this key now; it cannot be retrieved later."}
+
+@app.delete("/api/admin/teams/{team_id}/keys")
+def revoke_team_key(team_id:str,payload:dict,authorization:str|None=Header(None)):
+    if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
+    key=payload.get("api_key","")
+    if not key: raise HTTPException(400,"api_key is required")
+    digest=hash_key(key)
+    with db() as c:
+        cur=c.execute("DELETE FROM keys WHERE team_id=? AND hash=?",(team_id,digest))
+        if not cur.rowcount: raise HTTPException(404,"Key not found for team")
+    key_team_cache.pop(digest,None)
+    return {"revoked":True}
 
 @app.patch("/api/admin/teams/{team_id}/policy")
 def update_policy(team_id: str, payload: dict, authorization: str|None=Header(None)):
@@ -433,6 +512,48 @@ async def eval_run(payload:dict,authorization:str|None=Header(None)):
     rid=uuid.uuid4().hex
     with db() as c:c.execute("INSERT INTO eval_runs VALUES(?,?,?,?)",(rid,name,json.dumps(report),now()))
     return {"id":rid,"results":report}
+
+@app.post("/api/admin/evals/jobs",status_code=202)
+async def start_eval_job(payload:dict,authorization:str|None=Header(None)):
+    if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
+    job_id=uuid.uuid4().hex; name=str(payload.get("prompt","refund-agent"))
+    with db() as c:c.execute("INSERT INTO eval_jobs VALUES(?,?,? ,?,NULL,NULL,?,?)",(job_id,name,"queued",json.dumps(payload),now(),now()))
+    asyncio.create_task(run_eval_job(job_id,payload))
+    return {"id":job_id,"status":"queued","status_url":f"/api/admin/evals/jobs/{job_id}"}
+
+async def run_eval_job(job_id,payload):
+    name=str(payload.get("prompt","refund-agent"));dataset=payload.get("dataset",[]);models=payload.get("models",["groq","gemini"])
+    with db() as c:c.execute("UPDATE eval_jobs SET status='running',updated=? WHERE id=?",(now(),job_id))
+    try:
+        with db() as c: versions=[dict(r) for r in c.execute("SELECT * FROM prompts WHERE name=? ORDER BY version",(name,))]
+        report=[]
+        for v in versions:
+            for provider in models:
+                if provider not in PROVIDERS or not PROVIDERS[provider]["key"]: continue
+                start=time.perf_counter();correct=0;total_cost=0;errors=0
+                for item in dataset:
+                    question=redact(str(item.get("input","")));expected=str(item.get("expected",""))
+                    try:
+                        result=await resilient_call(provider,{"messages":[{"role":"user","content":v["template"].replace("{question}",question)}],"temperature":0})
+                        answer=result["choices"][0]["message"].get("content") or ""
+                        correct+=int(expected.lower() in answer.lower()) if expected else 0
+                        tin,tout=tokens_of(result);total_cost+=cost_of(provider,tin,tout)
+                    except Exception: errors+=1
+                report.append({"version":v["version"],"provider":provider,"accuracy":correct/max(len(dataset),1),"latency_ms":(time.perf_counter()-start)*1000,"cost_inr":total_cost,"errors":errors})
+        with db() as c:
+            c.execute("INSERT INTO eval_runs VALUES(?,?,?,?)",(job_id,name,json.dumps(report),now()))
+            c.execute("UPDATE eval_jobs SET status='completed',result=?,updated=? WHERE id=?",(json.dumps(report),now(),job_id))
+    except Exception as e:
+        with db() as c:c.execute("UPDATE eval_jobs SET status='failed',error=?,updated=? WHERE id=?",(type(e).__name__,now(),job_id))
+
+@app.get("/api/admin/evals/jobs/{job_id}")
+def get_eval_job(job_id:str,authorization:str|None=Header(None)):
+    if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
+    with db() as c: row=c.execute("SELECT id,name,status,result,error,created,updated FROM eval_jobs WHERE id=?",(job_id,)).fetchone()
+    if not row: raise HTTPException(404,"Eval job not found")
+    result=dict(row)
+    if result["result"]: result["result"]=json.loads(result["result"])
+    return result
 
 @app.get("/api/admin/evals")
 def evals(authorization:str|None=Header(None)):
