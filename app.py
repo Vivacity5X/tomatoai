@@ -30,6 +30,7 @@ TEST_HOOKS = os.getenv("ENABLE_TEST_HOOKS", "false").lower() == "true"
 USD_INR = float(os.getenv("USD_INR", "90"))
 THRESHOLD = float(os.getenv("CACHE_THRESHOLD", ".95"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "300"))
+EMBED_MODEL = os.getenv("EMBED_MODEL", "gemini-embedding-001")
 BREAKER_TRIP = int(os.getenv("BREAKER_TRIP", "3"))
 BREAKER_RESET = int(os.getenv("BREAKER_RESET_SECONDS", "20"))
 breaker = defaultdict(lambda: {"failures": 0, "opened_at": 0.0})
@@ -62,11 +63,38 @@ def init_db():
         """)
         cols={r[1] for r in c.execute("PRAGMA table_info(teams)")}
         if "token_budget" not in cols: c.execute("ALTER TABLE teams ADD COLUMN token_budget INTEGER DEFAULT 5000000")
+        cache_cols={r[1] for r in c.execute("PRAGMA table_info(cache)")}
+        if "embedding" not in cache_cols: c.execute("ALTER TABLE cache ADD COLUMN embedding TEXT")
+        if "scope" not in cache_cols: c.execute("ALTER TABLE cache ADD COLUMN scope TEXT")
         c.execute("INSERT OR IGNORE INTO teams(id,name) VALUES('demo','Tomato demo team')")
         c.execute("INSERT OR IGNORE INTO orders VALUES('ORD-1001','Asha','delivered',1299)")
         c.execute("INSERT OR IGNORE INTO orders VALUES('ORD-1002','Ravi','refunded',799)")
         c.execute("INSERT OR IGNORE INTO prompts VALUES('refund-agent',1,'You are a refund assistant. Check orders with tools and give concise policy-grounded answers. {question}',1)")
 init_db()
+
+trace_queue: asyncio.Queue = asyncio.Queue(maxsize=10000)
+trace_worker_task = None
+trace_dropped = 0
+
+@app.on_event("startup")
+async def start_trace_worker():
+    global trace_worker_task
+    if trace_worker_task is None or trace_worker_task.done(): trace_worker_task=asyncio.create_task(trace_worker())
+
+@app.on_event("shutdown")
+async def stop_trace_worker():
+    global trace_worker_task
+    if trace_worker_task:
+        trace_worker_task.cancel()
+        try: await trace_worker_task
+        except asyncio.CancelledError: pass
+        trace_worker_task=None
+
+async def trace_worker():
+    while True:
+        item=await trace_queue.get()
+        try: await asyncio.to_thread(write_trace,*item)
+        finally: trace_queue.task_done()
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def hash_key(k): return hashlib.sha256(k.encode()).hexdigest()
@@ -130,6 +158,20 @@ def tokens_of(resp):
     u=resp.get("usage") or {}; return int(u.get("prompt_tokens",0)),int(u.get("completion_tokens",0))
 def cost_of(name, tin,tout): return ((tin*PROVIDERS[name]["in"]+tout*PROVIDERS[name]["out"])/1_000_000)*USD_INR
 
+async def embed_text(text: str):
+    key=PROVIDERS["gemini"]["key"]
+    if not key: return None
+    url=f"https://generativelanguage.googleapis.com/v1beta/models/{EMBED_MODEL}:embedContent"
+    async with httpx.AsyncClient(timeout=8) as client:
+        r=await client.post(url,params={"key":key},json={"model":f"models/{EMBED_MODEL}","content":{"parts":[{"text":text}]}})
+        r.raise_for_status()
+        return r.json()["embedding"]["values"]
+
+def cosine(a,b):
+    if not a or not b or len(a)!=len(b): return 0.0
+    dot=sum(x*y for x,y in zip(a,b)); na=sum(x*x for x in a)**.5; nb=sum(y*y for y in b)**.5
+    return dot/(na*nb) if na and nb else 0.0
+
 class TeamIn(BaseModel):
     name: str = "New team"
     rpm: int = Field(60,ge=1)
@@ -179,11 +221,27 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
         return await stream_chat(body,team,x_tomato_chaos)
     key=hashlib.sha256((team["id"]+json.dumps(cleaned,sort_keys=True)+str(body.get("tools"))+str(body.get("response_format"))).encode()).hexdigest()
     chaos_requested=bool(x_tomato_chaos and x_tomato_chaos.startswith("fail-provider="))
+    cache_embedding=None; cache_scope=None
     if not chaos_requested:
         with db() as c:
             hit=c.execute("SELECT response,created FROM cache WHERE team_id=? AND key=?",(team["id"],key)).fetchone()
             if hit and time.time()-hit["created"]<CACHE_TTL:
                 result=json.loads(hit["response"]); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
+        # Semantic matches are limited to simple single-turn text requests. Tools,
+        # schemas, multimodal inputs and conversation history require exact matches.
+        cacheable=(not body.get("tools") and not body.get("response_format") and len(cleaned)==1 and cleaned[0].get("role")=="user" and isinstance(cleaned[0].get("content"),str))
+        if cacheable:
+            cache_scope=hashlib.sha256(json.dumps({"policy":team["policy"],"temperature":body.get("temperature"),"top_p":body.get("top_p"),"max_tokens":body.get("max_tokens")},sort_keys=True).encode()).hexdigest()
+            try:
+                cache_embedding=await embed_text(cleaned[0]["content"])
+                if cache_embedding:
+                    with db() as c:
+                        rows=c.execute("SELECT response,created,embedding FROM cache WHERE team_id=? AND scope=? AND embedding IS NOT NULL",(team["id"],cache_scope)).fetchall()
+                    for row in rows:
+                        if time.time()-row["created"]<=CACHE_TTL and cosine(cache_embedding,json.loads(row["embedding"]))>=THRESHOLD:
+                            result=json.loads(row["response"]); log_trace(team["id"],"cache",body.get("model","auto"),0,0,0,0,True,False,None); return result
+            except Exception:
+                cache_embedding=None
     routes=pick(team["policy"]); chaos=(x_tomato_chaos or "").replace("fail-provider=","").strip()
     if chaos in routes: routes.remove(chaos); routes.append(chaos)
     errors=[]; start=time.perf_counter(); response=None; chosen=None
@@ -212,44 +270,100 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
     if team["spent"]+cost>team["budget_inr"]: raise HTTPException(429,"Team INR budget exceeded")
     with db() as c:
         c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
-        if not chaos_requested: c.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?,?)",(team["id"],key,json.dumps(response),time.time()))
+        if not chaos_requested:
+            c.execute("INSERT OR REPLACE INTO cache(team_id,key,response,created,embedding,scope) VALUES(?,?,?,?,?,?)",(team["id"],key,json.dumps(response),time.time(),json.dumps(cache_embedding) if cache_embedding else None,cache_scope))
     log_trace(team["id"],chosen,PROVIDERS[chosen]["model"],tin,tout,cost,latency,False,len(errors)>0,None)
     return response
 
 async def stream_chat(body,team,chaos):
     routes=pick(team["policy"]); failed=(chaos or "").replace("fail-provider=","").strip()
     if failed in routes: routes.remove(failed); routes.append(failed)
+    errors=[]
     for name in routes:
-        if name==failed: continue
+        if name==failed: errors.append("chaos hook"); continue
         client=httpx.AsyncClient(timeout=None)
+        started=time.perf_counter()
         try:
             p=PROVIDERS[name]; headers={"Authorization":f"Bearer {p['key']}","Content-Type":"application/json"}
             upstream=await client.send(client.build_request("POST",p["url"],headers=headers,json={**body,"model":p["model"]}),stream=True)
             upstream.raise_for_status()
             async def generate():
+                tin=tout=0; frame=[]; stream_error=None
                 try:
-                    async for chunk in upstream.aiter_bytes(): yield chunk
+                    async for line in upstream.aiter_lines():
+                        if line:
+                            frame.append(line); continue
+                        if not frame: continue
+                        out,usage,done=filter_sse_frame(frame)
+                        frame=[]
+                        if usage:
+                            tin=int(usage.get("prompt_tokens",tin) or tin); tout=int(usage.get("completion_tokens",tout) or tout)
+                        if out: yield out.encode("utf-8")
+                        if done: break
+                    if frame:
+                        out,usage,done=filter_sse_frame(frame)
+                        if usage:
+                            tin=int(usage.get("prompt_tokens",tin) or tin); tout=int(usage.get("completion_tokens",tout) or tout)
+                        if out: yield out.encode("utf-8")
+                except Exception as e:
+                    stream_error=type(e).__name__
+                    raise
                 finally:
+                    latency=(time.perf_counter()-started)*1000
+                    cost=cost_of(name,tin,tout)
+                    with db() as c:
+                        c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
+                    log_trace(team["id"],name,p["model"],tin,tout,cost,latency,False,bool(errors),stream_error)
                     await upstream.aclose()
                     await client.aclose()
             return StreamingResponse(generate(),media_type="text/event-stream",headers={"X-Tomato-Provider":name,"Cache-Control":"no-cache"})
-        except Exception:
+        except Exception as e:
+            errors.append(type(e).__name__)
             await client.aclose()
             continue
-    raise HTTPException(502,"All configured providers failed")
+    raise HTTPException(502,"All configured providers failed",headers={"X-Tomato-Route-Errors":str(errors)})
+
+def filter_sse_frame(lines):
+    data=[line[5:].strip() for line in lines if line.startswith("data:")]
+    if not data: return "\n".join(lines)+"\n\n",None,False
+    payload="\n".join(data)
+    if payload.strip()=="[DONE]": return "data: [DONE]\n\n",None,True
+    try: obj=json.loads(payload)
+    except ValueError: return "\n".join(lines)+"\n\n",None,False
+    usage=obj.get("usage") or {}
+    if not usage:
+        for choice in obj.get("choices",[]):
+            usage=(choice.get("x_groq") or {}).get("usage") or usage
+    for choice in obj.get("choices",[]):
+        delta=choice.get("delta")
+        if isinstance(delta,dict):
+            for field in ("reasoning","reasoning_content","analysis"): delta.pop(field,None)
+            if delta.get("channel") in ("analysis","reasoning"): delta.pop("channel",None)
+    choices=obj.get("choices",[])
+    if choices and all(not ch.get("delta") and ch.get("finish_reason") is None for ch in choices):
+        if usage: return "data: "+json.dumps(obj,separators=(",",":"))+"\n\n",usage,False
+        return "",None,False
+    return "data: "+json.dumps(obj,separators=(",",":"))+"\n\n",usage,False
 
 def log_trace(tid,provider,model,tin,tout,cost,latency,hit,fallback,error):
-    with db() as c: c.execute("INSERT INTO traces VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(uuid.uuid4().hex,tid,provider,model,tin,tout,cost,latency,int(hit),int(fallback),error,now()))
+    global trace_dropped
+    item=(uuid.uuid4().hex,tid,provider,model,tin,tout,cost,latency,int(hit),int(fallback),error,now())
+    try: trace_queue.put_nowait(item)
+    except asyncio.QueueFull: trace_dropped+=1
+
+def write_trace(trace_id,tid,provider,model,tin,tout,cost,latency,hit,fallback,error,created):
+    with db() as c: c.execute("INSERT INTO traces VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(trace_id,tid,provider,model,tin,tout,cost,latency,hit,fallback,error,created))
 
 @app.get("/api/admin/dashboard")
-def dashboard(authorization: str|None=Header(None)):
+async def dashboard(authorization: str|None=Header(None)):
     if not authorization or authorization.split()[-1]!=os.getenv("ADMIN_TOKEN",""): raise HTTPException(401,"Admin token required")
+    await trace_queue.join()
     with db() as c:
         teams=[dict(r) for r in c.execute("SELECT id,name,rpm,budget_inr,spent,tokens,token_budget,policy FROM teams")]
         traces=[dict(r) for r in c.execute("SELECT * FROM traces ORDER BY created DESC LIMIT 500")]
     lats=sorted(t["latency_ms"] for t in traces if t["provider"]!="cache")
     def pct(q): return lats[min(len(lats)-1,int((len(lats)-1)*q))] if lats else 0
-    return {"teams":teams,"traces":traces,"metrics":{"requests":len(traces),"errors":sum(bool(t["error"]) for t in traces),"cache_hit_rate":sum(t["cache_hit"] for t in traces)/max(len(traces),1),"p50_ms":pct(.5),"p95_ms":pct(.95),"spend_inr":sum(t["cost_inr"] for t in traces)}}
+    return {"teams":teams,"traces":traces,"metrics":{"requests":len(traces),"errors":sum(bool(t["error"]) for t in traces),"cache_hit_rate":sum(t["cache_hit"] for t in traces)/max(len(traces),1),"p50_ms":pct(.5),"p95_ms":pct(.95),"spend_inr":sum(t["cost_inr"] for t in traces),"trace_dropped":trace_dropped}}
 
 @app.get("/admin", response_class=__import__("fastapi").responses.HTMLResponse)
 def admin_page():
@@ -328,22 +442,65 @@ def evals(authorization:str|None=Header(None)):
 
 @app.post("/agent/refund")
 async def refund_agent(payload:dict,authorization:str|None=Header(None)):
-    team=resolve(authorization); order_id=str(payload.get("order_id",""))
-    with db() as c: order=c.execute("SELECT * FROM orders WHERE id=?",(order_id,)).fetchone()
-    if not order: raise HTTPException(404,"Order not found")
-    question=f"Customer asks about refund for order {order_id}. Order record: {dict(order)}. Explain status and next step."
-    # The reference agent uses only this gateway's provider routing and tracing path.
-    result=await chat_agent_call(team,question)
-    return {"order":dict(order),"resolution":result}
+    team=resolve(authorization); order_id=str(payload.get("order_id","")).strip()
+    if not order_id: raise HTTPException(400,"order_id is required")
+    question=str(payload.get("message") or f"Check order {order_id} and explain its refund status and next step.")
+    return await chat_agent_call(team,order_id,question)
 
-async def chat_agent_call(team,question):
-    routes=pick(team["policy"]); start=time.perf_counter(); errors=[]
-    body={"messages":[{"role":"user","content":redact(question)}],"temperature":.2}
-    for provider in routes:
-        try:
-            result=await resilient_call(provider,body); tin,tout=tokens_of(result); cost=cost_of(provider,tin,tout)
-            with db() as c:c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
-            log_trace(team["id"],provider,PROVIDERS[provider]["model"],tin,tout,cost,(time.perf_counter()-start)*1000,False,bool(errors),None)
-            return result["choices"][0]["message"]["content"]
-        except Exception as e:errors.append(type(e).__name__)
-    raise HTTPException(502,"Agent provider failure")
+async def chat_agent_call(team,order_id,question):
+    with db() as c:
+        prompt=c.execute("SELECT template FROM prompts WHERE name='refund-agent' AND active=1 ORDER BY version DESC LIMIT 1").fetchone()
+    system=(prompt["template"] if prompt else "You are a refund support agent. Use tools to check order facts.").replace("{question}",redact(question))
+    system += "\nUse tools for order facts. Never issue a refund unless the customer clearly asks to issue or process one."
+    refund_authorized=bool(re.search(r"\b(?:please\s+)?(?:issue|process|initiate|request|give|send)\s+(?:me\s+)?(?:a\s+)?refund\b|\brefund\s+(?:my|this|the)\s+order\b|\bi want a refund\b|\bcan i get a refund\b",question,re.I))
+    messages=[{"role":"system","content":system},{"role":"user","content":redact(f"Order ID: {order_id}. Customer request: {question}")}]
+    tools=[
+        {"type":"function","function":{"name":"get_order","description":"Look up an order in the mock orders database.","parameters":{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"],"additionalProperties":False}}},
+        {"type":"function","function":{"name":"request_refund","description":"Issue an idempotent refund for an eligible delivered mock order, only when the customer explicitly asks to refund it.","parameters":{"type":"object","properties":{"order_id":{"type":"string"},"reason":{"type":"string"}},"required":["order_id","reason"],"additionalProperties":False}}}
+    ]
+    events=[]; started=time.perf_counter(); answer=""
+    for turn in range(5):
+        body={"messages":messages,"tools":tools,"tool_choice":"auto","temperature":.2}
+        errors=[]; result=None; provider_used=None
+        for provider in pick(team["policy"]):
+            try:
+                result=await resilient_call(provider,body); provider_used=provider; break
+            except Exception as e: errors.append(type(e).__name__)
+        if result is None: raise HTTPException(502,"Agent provider failure")
+        tin,tout=tokens_of(result); cost=cost_of(provider_used,tin,tout)
+        with db() as c:
+            current=c.execute("SELECT spent,tokens,budget_inr,token_budget FROM teams WHERE id=?",(team["id"],)).fetchone()
+            if current and (current["spent"]+cost>current["budget_inr"] or current["tokens"]+tin+tout>current["token_budget"]):
+                raise HTTPException(429,"Team budget exceeded during agent run")
+            if current:c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
+        log_trace(team["id"],provider_used,PROVIDERS[provider_used]["model"],tin,tout,cost,(time.perf_counter()-started)*1000,False,bool(errors),None)
+        message=result["choices"][0]["message"]; calls=message.get("tool_calls") or []
+        messages.append(message)
+        if not calls:
+            answer=message.get("content") or "I could not produce a resolution. Please try again."
+            break
+        for call in calls:
+            fn=call.get("function",{}); name=fn.get("name"); call_id=call.get("id",uuid.uuid4().hex)
+            try: args=json.loads(fn.get("arguments") or "{}")
+            except ValueError: args={}
+            if name=="get_order":
+                oid=str(args.get("order_id",""))
+                with db() as c: row=c.execute("SELECT * FROM orders WHERE id=?",(oid,)).fetchone() if oid==order_id else None
+                result_obj=dict(row) if row else {"error":"order not found"}
+            elif name=="request_refund":
+                oid=str(args.get("order_id",""))
+                if not refund_authorized: result_obj={"ok":False,"error":"customer has not explicitly requested a refund"}
+                elif oid!=order_id: result_obj={"ok":False,"error":"tool order_id must match the requested order_id"}
+                else:
+                  with db() as c:
+                    row=c.execute("SELECT * FROM orders WHERE id=?",(oid,)).fetchone()
+                    if not row: result_obj={"ok":False,"error":"order not found"}
+                    elif row["status"]=="refunded": result_obj={"ok":True,"status":"refunded","message":"Refund was already issued."}
+                    elif row["status"]!="delivered": result_obj={"ok":False,"status":row["status"],"error":"Only delivered orders can be refunded in this demo."}
+                    else:
+                        c.execute("UPDATE orders SET status='refunded' WHERE id=?",(oid,))
+                        result_obj={"ok":True,"status":"refunded","amount":row["amount"],"reason":str(args.get("reason","customer request"))}
+            else: result_obj={"error":"unknown tool"}
+            events.append({"tool":name,"result":result_obj})
+            messages.append({"role":"tool","tool_call_id":call_id,"content":json.dumps(result_obj)})
+    return {"order_id":order_id,"resolution":answer,"tool_events":events}

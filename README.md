@@ -35,7 +35,7 @@ Invoke-RestMethod -Method Post http://localhost:8000/v1/chat/completions -Header
 
 The gateway accepts OpenAI chat message, tool, and stream fields and replaces incoming model names with the configured provider model. `X-Tomato-Chaos: fail-provider=groq` excludes Groq for that request and tries the other configured provider. If a provider is not configured, it is not a usable route. `model: auto` uses the team policy (`cheapest`, `fastest`, or `quality`).
 
-## Four implementation phases
+## Implementation phases
 
 ### Phase 1 — Gateway and provider resilience
 
@@ -45,13 +45,13 @@ The gateway accepts OpenAI chat message, tool, and stream fields and replaces in
 
 Teams receive independent bearer keys, a requests-per-minute allowance, token and INR spend ceilings, blocked-topic terms, and a configurable routing policy (`cheapest`, `fastest`, or `quality`). Phone, email, Aadhaar-like number, and PAN-like identifier patterns are redacted from user text before provider calls. Retryable provider errors (429, 5xx, and network/timeouts) receive up to three attempts with exponential backoff; repeated failures open an in-process circuit breaker and route to another provider. Per-team prompt versions can be added and promoted without changing the gateway deployment. Requests can ask for JSON Schema output; the gateway validates the returned JSON and makes one repair attempt.
 
-### Phase 3 — Traces, cache, evals, and admin
+### Phase 3 — Traces, semantic cache, evals, and admin
 
-The gateway writes request traces to SQLite and exposes team spend, request counts, errors, cache hit rate, and p50/p95 latency at `/api/admin/dashboard`. `/admin` renders a small dashboard. The response cache uses a team-scoped hash of normalized request content and tool/schema settings, plus a TTL; exact matching avoids semantic false positives. This first version is deliberately an exact cache, not an embedding-based semantic cache. `/api/admin/evals/run` runs a supplied dataset across prompt versions and configured providers and reports expected-substring accuracy, elapsed time, and estimated INR cost.
+The gateway submits traces to a bounded in-process async queue, whose worker writes them to SQLite off the request path. The admin dashboard waits for queued writes before reading, then exposes team spend, request counts, errors, cache hit rate, dropped trace count, and p50/p95 latency at `/api/admin/dashboard`. `/admin` renders a small dashboard. When Gemini credentials are configured, the cache embeds eligible single-turn user prompts with `EMBED_MODEL`, then compares cosine similarity against unexpired entries scoped to the team, routing policy, and generation settings. The configured `CACHE_THRESHOLD` and `CACHE_TTL` control reuse. Tools, schema-constrained requests, and multi-turn conversations use exact matching only. If embeddings are unavailable, the gateway safely falls back to exact matching. `/api/admin/evals/run` runs a supplied dataset across prompt versions and configured providers and reports expected-substring accuracy, elapsed time, and estimated INR cost.
 
 ### Phase 4 — Refund reference agent and deployment
 
-`POST /agent/refund` looks up a seeded mock order and asks the routed model for an explanation. Its model call goes through the same provider adapter and trace store. A Dockerfile provides a minimal container deployment. The admin endpoint and evaluator hooks are intended for a trusted internal network until proper identity, TLS termination, persistent production storage, and operational controls are added.
+`POST /agent/refund` runs a tool-calling refund agent over the seeded mock orders database. The model can call `get_order` and `request_refund`; refund mutations are restricted to the order in the request and require an explicit customer refund request. The agent loads the currently promoted `refund-agent` prompt and routes each model turn through the gateway's provider fallback, budget accounting, and trace pipeline. Tool results are returned in `tool_events` and model-call traces appear in the admin dashboard. A Dockerfile provides a minimal container deployment. The admin endpoint and evaluator hooks are intended for a trusted internal network until proper identity, TLS termination, persistent production storage, and operational controls are added.
 
 ## Control plane API
 
@@ -67,12 +67,19 @@ All `/api/admin/*` endpoints require `Authorization: Bearer $ADMIN_TOKEN`.
 | `POST /api/admin/prompts/{name}/promote/{version}` | Promote a prompt without a deploy |
 | `POST /api/admin/evals/run` | Compare versions with `{"prompt":"refund-agent","dataset":[{"input":"...","expected":"..."}],"models":["groq","gemini"]}` |
 | `GET /api/admin/evals` | List saved eval runs |
+| `POST /agent/refund` | Run the refund agent with `{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}` |
 
 The evaluator hooks are exactly `POST /api/eval/team` with optional `rpm`, `budget_inr`, and `blocked_topics`, returning `api_key`, and `GET /api/eval/providers` returning the accepted names. They are available only when `ENABLE_TEST_HOOKS=true`.
 
+To try the agent with a team key, submit a lookup first: `{"order_id":"ORD-1001","message":"Check this order and explain the refund status."}`. Then try an explicit request: `{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}`. The first call should use `get_order`; the second may call `request_refund` and changes only the local demo row. Inspect returned `tool_events` and `/api/admin/dashboard` traces.
+
+### Phase 5 — Stream accounting and response hygiene
+
+The SSE proxy parses provider event frames, removes reasoning-only deltas before forwarding, preserves content and tool-call deltas, reads final provider usage when available, updates team spend/token totals, and queues a trace when the stream ends. If a client disconnects or the stream errors, the partial usage (when supplied) is still recorded with an error marker. Since usage often arrives only at stream completion, a streamed request can cross a budget ceiling before the gateway knows the final provider token count; later requests are blocked using the updated totals.
+
 ## Design notes and limits
 
-The hot path ends after the provider response is validated, accounting is updated, and the trace is written. In this reference build, SQLite trace writes and RPM accounting are synchronous, and the circuit breaker is in process. A production deployment should enqueue redacted trace events to a durable queue, and use shared Redis state for breakers and distributed limits. The current cache is exact-match and team-isolated; semantic reuse needs a real embedding index, threshold calibration, and retrieval tests before it can be enabled safely. Provider-reported usage drives cost accounting when present; some providers may omit usage on streamed responses, so streaming usage is not yet fully accounted. The streaming path supports provider SSE and tools passthrough, but it does not retry after response bytes have begun. Load-test results, shadow traffic, and a truly tool-executing agent are follow-up production work.
+The hot path ends after the provider response is validated, accounting is updated, and the trace is queued. The async trace queue and circuit breaker are in process; queued traces can be lost if the process exits and breaker state is not shared across replicas. A production deployment should use a durable queue and shared Redis state for breakers and distributed limits. Semantic cache entries live in SQLite and embeddings are fetched from Gemini; this is suitable for a local reference deployment rather than high-volume vector search. Provider-reported usage drives cost accounting when present; some providers may omit usage on streamed responses, so streaming usage is not yet fully accounted. The streaming path supports provider SSE and tools passthrough, but it does not retry after response bytes have begun. Load-test results, shadow traffic, and a truly tool-executing agent are follow-up production work.
 
 ## Configuration
 
