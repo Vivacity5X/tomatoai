@@ -53,16 +53,17 @@ async def batch(url,count,headers):
     body={"model":"auto","stream":True,"messages":[{"role":"user","content":"benchmark stream"}]}
     async with httpx.AsyncClient(timeout=30) as client:
         async def one():
-            start=time.perf_counter(); first=None; chunks=0; setup=0.0; headers_ms=0.0
+            start=time.perf_counter(); first=None; chunks=0; setup=0.0; pre_provider=0.0; headers_ms=0.0
             async with client.stream("POST",url,headers=headers,json=body) as response:
                 headers_ms=(time.perf_counter()-start)*1000
                 response.raise_for_status()
                 setup=float(response.headers.get("x-tomato-gateway-setup-ms","0"))
+                pre_provider=float(response.headers.get("x-tomato-gateway-pre-provider-ms","0"))
                 async for line in response.aiter_lines():
                     if line.startswith("data:"):
                         if first is None:first=(time.perf_counter()-start)*1000
                         chunks+=1
-            return first or (time.perf_counter()-start)*1000,chunks,setup,headers_ms
+            return first or (time.perf_counter()-start)*1000,chunks,setup,headers_ms,pre_provider
         return await asyncio.gather(*(one() for _ in range(count)))
 
 async def main(count):
@@ -78,11 +79,11 @@ async def main(count):
     await asyncio.gather(batch("http://127.0.0.1:8091/v1/chat/completions",warmup,{}),batch("http://127.0.0.1:8092/v1/chat/completions",warmup,team_headers))
     direct=await batch("http://127.0.0.1:8091/v1/chat/completions",count,{})
     through=await batch("http://127.0.0.1:8092/v1/chat/completions",count,team_headers)
-    direct_ttft=[x[0] for x in direct];gateway_ttft=[x[0] for x in through];gateway_setup=[x[2] for x in through];direct_headers=[x[3] for x in direct]
-    overhead=max(0,percentile(gateway_setup,.95)-percentile(direct_headers,.95))
+    direct_ttft=[x[0] for x in direct];gateway_ttft=[x[0] for x in through];gateway_setup=[x[2] for x in through];direct_headers=[x[3] for x in direct];gateway_pre=[x[4] for x in through]
+    overhead=percentile(gateway_pre,.95)
     async with httpx.AsyncClient(timeout=30) as client:
         dashboard=(await client.get("http://127.0.0.1:8092/api/admin/dashboard",headers=admin)).json()
-    report={"concurrency":count,"warmup_streams_per_path":warmup,"provider_delay_ms":PROVIDER_DELAY*1000,"direct_provider_headers_p95_ms":round(percentile(direct_headers,.95),2),"direct_provider_ttft_p50_ms":round(percentile(direct_ttft,.5),2),"direct_provider_ttft_p95_ms":round(percentile(direct_ttft,.95),2),"gateway_ttft_p50_ms":round(percentile(gateway_ttft,.5),2),"gateway_ttft_p95_ms":round(percentile(gateway_ttft,.95),2),"gateway_setup_p50_ms":round(percentile(gateway_setup,.5),2),"gateway_setup_p95_ms":round(percentile(gateway_setup,.95),2),"estimated_gateway_overhead_p95_ms":round(overhead,2),"streams_completed":sum(x[1]>0 for x in through),"dashboard_trace_count":dashboard["metrics"]["requests"],"trace_dropped":dashboard["metrics"]["trace_dropped"],"provider":"local mock; not a live-provider benchmark"}
+    report={"concurrency":count,"warmup_streams_per_path":warmup,"provider_delay_ms":PROVIDER_DELAY*1000,"direct_provider_headers_p95_ms":round(percentile(direct_headers,.95),2),"direct_provider_ttft_p50_ms":round(percentile(direct_ttft,.5),2),"direct_provider_ttft_p95_ms":round(percentile(direct_ttft,.95),2),"gateway_ttft_p50_ms":round(percentile(gateway_ttft,.5),2),"gateway_ttft_p95_ms":round(percentile(gateway_ttft,.95),2),"gateway_pre_provider_p50_ms":round(percentile(gateway_pre,.5),2),"gateway_pre_provider_p95_ms":round(percentile(gateway_pre,.95),2),"gateway_setup_p50_ms":round(percentile(gateway_setup,.5),2),"gateway_setup_p95_ms":round(percentile(gateway_setup,.95),2),"estimated_gateway_overhead_p95_ms":round(overhead,2),"streams_completed":sum(x[1]>0 for x in through),"dashboard_trace_count":dashboard["metrics"]["requests"],"trace_dropped":dashboard["metrics"]["trace_dropped"],"provider":"local mock; not a live-provider benchmark"}
     print(json.dumps(report,indent=2))
     gateway.should_exit=True;mock_server.should_exit=True
     gateway_thread.join(timeout=2);mock_thread.join(timeout=2)

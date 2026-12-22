@@ -82,9 +82,9 @@ Run the reproducible local harness with:
 uv run python scripts/load_test.py --concurrency 50
 ```
 
-It starts an in-process mock provider and a gateway, warms each path with 10 streams, then sends 50 concurrent SSE requests. It compares direct-provider response-header latency with gateway setup timing from `X-Tomato-Gateway-Setup-Ms`, checks completed streams and trace drops, and prints an estimated overhead. It uses no real provider keys and writes a unique database under ignored `data/` per run.
+It starts an in-process mock provider and a gateway, warms each path with 10 streams, then sends 50 concurrent SSE requests. The gateway reports `X-Tomato-Gateway-Pre-Provider-Ms`, measured from request handling through auth, validation, redaction, and routing up to the outbound provider call; this excludes provider processing. The harness also reports direct-provider and end-to-end timings, completed streams, and trace drops. It uses no real provider keys and writes a unique database under ignored `data/` per run.
 
-Measured on the Windows development workspace (50 streams, 10 warmups per path, mock provider with a 25 ms delay): all 50 measured streams completed and 0 traces were dropped. Direct mock-provider response-header p95 was 501 ms; gateway setup p95 was 463 ms, so the estimated additional gateway setup overhead was 0 ms after flooring negative differences at zero. This synthetic local run is below the 50 ms target, but the estimate is noisy because it subtracts independent batches and does not represent a live provider or production host. Repeat on the target deployment host before making a performance claim.
+Measured on the Windows development workspace (50 streams, 10 warmups per path, mock provider with a 25 ms delay): all 50 measured streams completed and 0 traces were dropped. The gateway's pre-provider processing p95 was 232 ms, above the 50 ms goal. This local synthetic run therefore does not pass G2; repeat on the target deployment host after further profiling before making a performance claim.
 
 The evaluator hooks are exactly `POST /api/eval/team` with optional `rpm`, `budget_inr`, and `blocked_topics`, returning `api_key`, and `GET /api/eval/providers` returning the accepted names. They are available only when `ENABLE_TEST_HOOKS=true`.
 

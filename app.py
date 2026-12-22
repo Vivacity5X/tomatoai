@@ -222,6 +222,7 @@ def eval_providers():
 
 @app.post("/v1/chat/completions")
 async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chaos: str|None=Header(None)):
+    request_started=time.perf_counter()
     team=resolve(authorization); body=await req.json(); messages=body.get("messages")
     if not isinstance(messages,list) or not messages: raise HTTPException(400,"messages must be a non-empty array")
     if team["spent"] >= team["budget_inr"]: raise HTTPException(429,"Team INR budget exceeded")
@@ -242,7 +243,7 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
     if len(window)>=team["rpm"]: raise HTTPException(429,"Team requests-per-minute limit exceeded")
     window.append(now_sec)
     if body.get("stream"):
-        return await stream_chat(body,team,x_tomato_chaos)
+        return await stream_chat(body,team,x_tomato_chaos,request_started)
     key=hashlib.sha256((team["id"]+json.dumps(cleaned,sort_keys=True)+str(body.get("tools"))+str(body.get("response_format"))).encode()).hexdigest()
     chaos_requested=bool(x_tomato_chaos and x_tomato_chaos.startswith("fail-provider="))
     cache_embedding=None; cache_scope=None
@@ -301,7 +302,7 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
     log_trace(team["id"],chosen,PROVIDERS[chosen]["model"],tin,tout,cost,latency,False,len(errors)>0,None)
     return response
 
-async def stream_chat(body,team,chaos):
+async def stream_chat(body,team,chaos,request_started):
     routes=pick(team["policy"]); failed=(chaos or "").replace("fail-provider=","").strip()
     if failed in routes: routes.remove(failed); routes.append(failed)
     errors=[]
@@ -315,11 +316,13 @@ async def stream_chat(body,team,chaos):
         own_client=client is None
         if own_client:client=httpx.AsyncClient(timeout=None)
         started=time.perf_counter()
+        pre_provider_ms=0.0
         try:
             p=PROVIDERS[name]; headers={"Authorization":f"Bearer {p['key']}","Content-Type":"application/json"}
             upstream=None
             for attempt in range(3):
                 try:
+                    if attempt==0:pre_provider_ms=(time.perf_counter()-request_started)*1000
                     upstream=await client.send(client.build_request("POST",p["url"],headers=headers,json={**body,"model":p["model"]}),stream=True)
                     upstream.raise_for_status();break
                 except (httpx.RequestError,httpx.HTTPStatusError) as e:
@@ -358,7 +361,7 @@ async def stream_chat(body,team,chaos):
                     await upstream.aclose()
                     if own_client:await client.aclose()
             setup_ms=(time.perf_counter()-started)*1000
-            return StreamingResponse(generate(),media_type="text/event-stream",headers={"X-Tomato-Provider":name,"X-Tomato-Gateway-Setup-Ms":f"{setup_ms:.3f}","Cache-Control":"no-cache"})
+            return StreamingResponse(generate(),media_type="text/event-stream",headers={"X-Tomato-Provider":name,"X-Tomato-Gateway-Pre-Provider-Ms":f"{pre_provider_ms:.3f}","X-Tomato-Gateway-Setup-Ms":f"{setup_ms:.3f}","Cache-Control":"no-cache"})
         except Exception as e:
             breaker[name]["failures"]+=1
             if breaker[name]["failures"]>=BREAKER_TRIP:breaker[name]["opened_at"]=time.time()
