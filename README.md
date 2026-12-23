@@ -1,37 +1,47 @@
 # Tomato AI Platform
 
-I built Tomato AI as a shared LLM gateway for product teams. It gives teams one OpenAI-compatible API for multiple providers, with team keys, routing, fallback, privacy filters, usage controls, prompt versions, evals, traces, and a refund-agent example.
+Tomato AI is a shared LLM gateway for product teams. It gives teams one OpenAI-compatible API for multiple model providers, routing, fallback, privacy filters, budgets, a semantic cache, prompt evaluation, traces, and a refund-agent example.
 
 ## The problem
 
-Tomato’s product teams call model providers directly. That makes outages disruptive, spend hard to predict, prompt changes difficult to audit, and customer information easy to leak into logs. Each team also has to build its own provider integrations and retry behavior.
+Tomato’s teams call model providers directly. Provider outages interrupt customer support, spend is hard to predict, prompt versions are difficult to audit, and personal information can end up in logs. Each team also has to build its own provider integration and retry behavior.
 
-Tomato AI puts those controls behind one API. Teams send a chat request to the gateway; the gateway selects a provider according to team policy, applies guardrails, accounts for usage, and records a trace. Teams can change budgets and routing policy without changing their integration.
+Tomato AI puts those controls behind one API. A team sends a chat request to the gateway; the gateway authenticates the key, applies policy, routes to a provider, accounts for usage, and records a trace.
 
-## What Tomato AI can do
+## Live deployment
 
-- Accept OpenAI-shaped chat requests, including SSE streaming and tool-call payloads.
-- Route `model: "auto"` using a team’s `cheapest`, `fastest`, or `quality` policy.
-- Call Groq and Gemini, retry provider failures, fall back to another provider, and honor `X-Tomato-Chaos: fail-provider=<name>`.
-- Authenticate teams with bearer keys and enforce per-key RPM plus team token and INR budgets.
-- Redact phone, email, Aadhaar-like, and PAN-like values before sending user text to a provider.
-- Block configured topics and validate JSON-schema responses with one repair attempt.
-- Cache eligible single-turn requests using Gemini embeddings, a similarity threshold, TTL, and per-team isolation. Exact matching is used for requests with tools, schemas, or conversation history.
-- Version and promote prompts, run model comparisons, and inspect request traces and team spend.
-- Run a refund agent with tools against a mock orders database.
-- Optionally sample non-streaming requests to a candidate provider and inspect a comparison report.
+- **API base:** [https://ckstomatoai.duckdns.org](https://ckstomatoai.duckdns.org)
+- **Health:** [https://ckstomatoai.duckdns.org/health](https://ckstomatoai.duckdns.org/health)
+- **Admin UI:** [https://ckstomatoai.duckdns.org/admin](https://ckstomatoai.duckdns.org/admin)
+- **Source:** [github.com/Vivacity5X/tomatoai](https://github.com/Vivacity5X/tomatoai)
+
+The demo runs on one Ubuntu EC2 instance with Docker Compose. Caddy terminates HTTPS. The gateway, Redis, trace worker, and eval worker run as separate containers on the same host. This is a live demo, not a highly available production deployment: SQLite and the containers share one machine and its attached storage.
+
+The admin UI and admin APIs require the private `ADMIN_TOKEN`. It is not included here. API keys are returned only once by the team-creation endpoint; keep them private.
+
+## What it does
+
+- Accepts OpenAI-shaped chat requests, SSE streaming, and tool-call payloads.
+- Routes `model: "auto"` using a team policy: `cheapest`, `fastest`, or `quality`.
+- Calls Groq and Gemini, retries provider failures, falls back between providers, and honors `X-Tomato-Chaos: fail-provider=<name>`.
+- Authenticates teams with bearer keys and enforces per-key requests per minute plus team token and INR budgets.
+- Redacts phone, email, Aadhaar-like, and PAN-like patterns before provider calls.
+- Blocks configured topics and validates JSON-schema responses with one repair attempt.
+- Uses Gemini embeddings for eligible semantic cache requests, with a threshold, TTL, and per-team isolation. Requests involving tools, schemas, or conversation history use exact matching.
+- Stores versioned prompts, compares versions across models, and exposes traces and spend in the admin UI.
+- Runs a refund-resolution agent using tools against a mock orders database.
+- Includes an optional sampled shadow-call path for non-streaming requests. It is currently disabled in the live deployment.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Teams[Product teams] -->|OpenAI-compatible API| Gateway[FastAPI gateway]
-  Admin[Admin UI] --> Gateway
+  Teams[Product teams and judge clients] -->|OpenAI-compatible HTTPS| Caddy[Caddy TLS proxy]
+  Admin[Admin UI] --> Caddy
+  Caddy --> Gateway[FastAPI gateway]
   Agent[Refund agent] --> Gateway
-  Internet[HTTPS clients] --> Caddy[Caddy TLS proxy]
-  Caddy --> Gateway
   Gateway -->|route, retry, fallback| Providers[Groq and Gemini]
-  Gateway -->|trace events and eval jobs| Redis[(Redis Streams with AOF)]
+  Gateway -->|trace and eval jobs| Redis[(Redis Streams with AOF)]
   Redis --> TraceWorker[Trace worker]
   Redis --> EvalWorker[Eval worker]
   Gateway --> Store[(SQLite control data)]
@@ -40,148 +50,49 @@ flowchart LR
   Gateway --> Orders[(Mock orders table)]
 ```
 
-Docker Compose runs Caddy, the gateway, Redis, a trace worker, and an eval worker. Redis Streams persist queued trace and eval jobs with AOF. The services share the SQLite data volume in this reference deployment. Running the gateway directly with `uvicorn` uses in-process queues instead of Redis workers.
+The gateway handles requests. Redis Streams carry trace and eval jobs to background workers. SQLite stores teams, keys, usage, prompt versions, traces, eval runs, and mock orders. Docker Compose restarts the containers after an instance reboot.
 
-## Run locally with uv
+## Judge walkthrough
 
-Use Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). In PowerShell, from the repository folder:
+The automated test hooks are enabled in the live deployment. The steps below use Windows PowerShell.
 
-```powershell
-uv venv
-uv pip install --python .venv\Scripts\python.exe -r requirements.txt
-Copy-Item .env.example .env
-notepad .env
-```
-
-In `.env`, set a private `ADMIN_TOKEN`, add your Groq and Gemini keys, and set `ENABLE_TEST_HOOKS=true` for the evaluator test hooks. Keep `.env` out of Git. Rotate any credential that has been pasted into a shared channel.
-
-Start the local single-process gateway:
-
-```powershell
-uv run uvicorn app:app --reload
-```
-
-Open [http://localhost:8000/docs](http://localhost:8000/docs) for the API and [http://localhost:8000/admin](http://localhost:8000/admin) for the control plane. `/health` shows which provider integrations are configured.
-
-## Run the multi-service stack
-
-With Docker Compose installed and `.env` configured (set `DOMAIN=localhost` for a local Compose run):
-
-```powershell
-docker compose up --build -d
-docker compose ps
-docker compose logs -f gateway trace-worker eval-worker
-```
-
-Stop the services with:
-
-```powershell
-docker compose down
-```
-
-Named volumes retain Redis and SQLite data. `docker compose down -v` removes those volumes and their local data.
-
-## Live demo
-
-- API base URL: <https://ckstomatoai.duckdns.org>
-- Health: <https://ckstomatoai.duckdns.org/health>
-- Admin UI: <https://ckstomatoai.duckdns.org/admin>
-
-The current demo runs on one Ubuntu EC2 instance using Docker Compose. Caddy terminates HTTPS, and the gateway, Redis, trace worker, and eval worker run as containers on that host. The setup is suitable for a demo, not high availability: SQLite and the containers share a single machine and its attached storage. The instance, storage, outbound traffic, and model-provider calls may use AWS or provider credits; check current account usage and billing. DuckDNS is pointed at the instance's public IPv4 address. If that address changes after stopping and starting EC2, update the DuckDNS record.
-
-### Deploy on AWS EC2
-
-1. Launch an Ubuntu EC2 instance. Select an instance type shown as eligible for your AWS account; this demo was installed on a 2-vCPU instance with about 1 GiB RAM and 20 GiB disk. Create and securely save a `.pem` key pair.
-2. In the instance security group, allow SSH (port 22) from your own IP, and HTTP (80) and HTTPS (443) from anywhere. Do not expose gateway port 8000.
-3. Create a free DuckDNS subdomain and point its IPv4 address at the instance's public IPv4 address. Keep ports 80 and 443 reachable so Caddy can issue and renew HTTPS certificates.
-4. Connect from PowerShell, replacing the hostname if needed:
-
-   ```powershell
-   ssh -i "$HOME\Downloads\tomatoai-key.pem" ubuntu@ec2-16-171-160-131.eu-north-1.compute.amazonaws.com
-   ```
-
-5. On Ubuntu, install Docker Compose and Git, enable Docker at boot, and add swap on a small-memory instance:
-
-   ```bash
-   sudo apt update
-   sudo apt install -y docker.io docker-compose-v2 git
-   sudo systemctl enable --now docker
-   sudo fallocate -l 2G /swapfile
-   sudo chmod 600 /swapfile
-   sudo mkswap /swapfile
-   sudo swapon /swapfile
-   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-   ```
-
-   Skip swap creation if `/swapfile` is already active. `Text file busy` or `Device or resource busy` means it is already enabled; verify with `swapon --show`.
-
-6. Clone the repository and create the server-only environment file:
-
-   ```bash
-   git clone https://github.com/Vivacity5X/tomatoai.git
-   cd tomatoai
-   cp .env.example .env
-   nano .env
-   ```
-
-   Set `DOMAIN` to the DuckDNS hostname, a new strong `ADMIN_TOKEN`, and your provider API keys. Set `ENABLE_TEST_HOOKS=true` if the evaluator needs the required team/provider hooks. Leave `REDIS_URL` blank; Compose supplies the internal Redis URL to the gateway and workers. Keep `.env` on EC2 and out of Git. Rotate any credentials previously pasted into chat or committed by mistake.
-
-7. Build and start the stack:
-
-   ```bash
-   sudo docker compose up --build -d
-   sudo docker compose ps
-   curl https://YOUR-HOSTNAME/health
-   ```
-
-   Replace `YOUR-HOSTNAME` with the DuckDNS hostname. Caddy obtains and renews the HTTPS certificate automatically. The app API is at the hostname root; the admin UI is `/admin`.
-
-8. To deploy later commits:
-
-   ```bash
-   cd ~/tomatoai
-   git pull origin main
-   sudo docker compose up -d --build gateway trace-worker eval-worker
-   ```
-
-Compose uses `restart: unless-stopped`, and Docker is enabled at boot, so containers restart after an instance reboot. Monitor `sudo docker compose ps`, provider usage, and AWS billing. Do not run `docker compose down -v` unless you intend to delete persisted Redis and SQLite data.
-
-## Try the gateway
-
-Set `$base` to the live deployment or your local server. The deployed URL enables HTTPS:
+### 1. Check health and provider names
 
 ```powershell
 $base = "https://ckstomatoai.duckdns.org"
-# For local development instead, use: $base = "http://localhost:8000"
+
+Invoke-RestMethod "$base/health"
+Invoke-RestMethod "$base/api/eval/providers"
 ```
 
-Create a team through the test hook. The returned API key is shown once, so keep it private in your current shell:
+The first endpoint reports configured providers. The second lists the provider names accepted by the chaos header.
+
+### 2. Create a team key and send a chat request
 
 ```powershell
 $team = Invoke-RestMethod -Method Post `
   -Uri "$base/api/eval/team" `
   -ContentType 'application/json' `
-  -Body '{"name":"support-demo","rpm":60,"budget_inr":1000,"blocked_topics":[]}'
+  -Body '{"rpm":60,"budget_inr":1000,"blocked_topics":[]}'
 
 $key = $team.api_key
-```
+$body = '{"model":"auto","messages":[{"role":"user","content":"Reply with one word: hello"}]}'
 
-Send an OpenAI-compatible chat request:
-
-```powershell
-$body = '{"model":"auto","messages":[{"role":"user","content":"Summarize the refund policy briefly."}]}'
-
-Invoke-RestMethod -Method Post `
+$chat = Invoke-RestMethod -Method Post `
   -Uri "$base/v1/chat/completions" `
   -Headers @{ Authorization = "Bearer $key" } `
   -ContentType 'application/json' `
   -Body $body
+
+$chat.choices[0].message | ConvertTo-Json -Depth 5
 ```
 
-To force Groq to be treated as failed for one request and check fallback:
+The gateway returns an OpenAI-compatible completion. The `auto` model name uses the new team’s routing policy.
+
+### 3. Check provider fallback
 
 ```powershell
-$body = '{"model":"auto","messages":[{"role":"user","content":"Unique chaos check 48291. Reply with one word."}]}'
+$chaosBody = '{"model":"auto","messages":[{"role":"user","content":"Unique chaos check 87314. Reply with one word."}]}'
 
 Invoke-RestMethod -Method Post `
   -Uri "$base/v1/chat/completions" `
@@ -190,12 +101,14 @@ Invoke-RestMethod -Method Post `
     "X-Tomato-Chaos" = "fail-provider=groq"
   } `
   -ContentType 'application/json' `
-  -Body $body
+  -Body $chaosBody
 ```
 
-The unique prompt avoids an earlier cache entry. The returned `model` should be Gemini when both providers are configured.
+With the default cheapest policy and both providers configured, the response should come from Gemini after Groq is failed for that request.
 
-For SSE streaming, use `Invoke-WebRequest -UseBasicParsing` in Windows PowerShell:
+### 4. Check SSE streaming
+
+`Invoke-WebRequest` preserves the JSON body correctly in Windows PowerShell:
 
 ```powershell
 $streamBody = '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Count from one to three."}]}'
@@ -209,118 +122,61 @@ $stream.StatusCode
 $stream.Content
 ```
 
-Expect HTTP 200, `data:` chunks, and a final `data: [DONE]`.
+Expect HTTP 200, SSE `data:` chunks, and a final `data: [DONE]`.
 
-## Try the refund agent
+### 5. Check the refund agent and its tool events
 
-The mock database contains `ORD-1001` (delivered) and `ORD-1002` (refunded). First ask for a lookup:
+The mock orders are `ORD-1001` (delivered) and `ORD-1002` (refunded).
 
 ```powershell
-$lookup = Invoke-RestMethod -Method Post `
+$agent = Invoke-RestMethod -Method Post `
   -Uri "$base/agent/refund" `
   -Headers @{ Authorization = "Bearer $key" } `
   -ContentType 'application/json' `
   -Body '{"order_id":"ORD-1001","message":"Check this order and explain its refund status."}'
 
-$lookup | ConvertTo-Json -Depth 10
+$agent | ConvertTo-Json -Depth 10
+$agent.tool_events | ConvertTo-Json -Depth 10
 ```
 
-Inspect `tool_events` for `get_order`. To request a mock refund explicitly:
+The response includes a resolution and tool events such as `get_order`. Refund actions are limited to the submitted order ID and require an explicit customer request.
 
-```powershell
-$refund = Invoke-RestMethod -Method Post `
-  -Uri "$base/agent/refund" `
-  -Headers @{ Authorization = "Bearer $key" } `
-  -ContentType 'application/json' `
-  -Body '{"order_id":"ORD-1001","message":"Please issue a refund for this delivered order."}'
+### 6. Check team controls and guardrails
 
-$refund.tool_events | ConvertTo-Json -Depth 10
-$refund.resolution
-```
+Create disposable teams with the test hook to check policy behavior:
 
-Refund actions are limited to the submitted order ID and require an explicit customer request. Agent model calls and usage appear in the admin traces.
+- `{"rpm":1,...}`: the second request with that key should return HTTP 429.
+- `{"budget_inr":0.000001,...}`: a request that exceeds the INR budget should return HTTP 429.
+- `{"token_budget":1,...}`: a request that exceeds the token budget should return HTTP 429. Provider usage is recorded even when the response is rejected.
+- `{"blocked_topics":["refund"],...}`: a request containing “refund” should return HTTP 400.
 
-## Run a background prompt evaluation
+Repeated identical requests for one team should create a cache hit. Sending the same prompt for a second team should call a provider instead of using the first team’s cached response.
 
-Set the admin token in PowerShell to the value in `.env`:
+For PII redaction, a synthetic test with a phone, email, Aadhaar-like value, and PAN-like value returned `[PHONE]`, `[EMAIL]`, `[AADHAAR]`, and `[PAN]`. A JSON-schema request returned `{"status":"ok"}`.
 
-```powershell
-$admin = "Bearer YOUR_ADMIN_TOKEN"
-```
+### 7. Inspect traces and team spend
 
-Create a new prompt version, then queue an evaluation across both providers:
+Open the [admin UI](https://ckstomatoai.duckdns.org/admin), enter the private admin token, and click **Load platform**. The dashboard shows request/error totals, cache hit rate, p50/p95 trace latency, spend, dropped traces, team usage, and recent traces. Admin APIs require `Authorization: Bearer <ADMIN_TOKEN>`.
 
-```powershell
-$version = Invoke-RestMethod -Method Post `
-  -Uri "$base/api/admin/prompts/refund-agent/versions" `
-  -Headers @{ Authorization = $admin } `
-  -ContentType 'application/json' `
-  -Body '{"template":"You are a refund assistant. Use order tools and answer briefly. {question}"}'
+Trace, team, prompt, and evaluation data are protected by admin authentication. Do not put the admin token or provider keys in this README or in source control.
 
-$job = Invoke-RestMethod -Method Post `
-  -Uri "$base/api/admin/evals/jobs" `
-  -Headers @{ Authorization = $admin } `
-  -ContentType 'application/json' `
-  -Body '{"prompt":"refund-agent","dataset":[{"input":"What is the refund status?","expected":"refund"}],"models":["groq","gemini"]}'
+### 8. Check prompt evaluation
 
-do {
-  Start-Sleep -Seconds 1
-  $result = Invoke-RestMethod -Uri "$base$($job.status_url)" -Headers @{ Authorization = $admin }
-} while ($result.status -in @("queued", "running"))
+The live deployment has a `refund-eval` prompt v1/v2 comparison across Groq and Gemini. It completed with four result rows, zero call errors, and 1.0 accuracy on a two-example dataset. This confirms the eval job and worker flow; two examples are only a smoke check, not a reliable quality benchmark.
 
-$result | ConvertTo-Json -Depth 10
-```
+An authorized admin can inspect reports at `GET /api/admin/evals/jobs/{id}` and prompt versions at `GET /api/admin/prompts/{name}`. A `completed` job should be checked for non-empty result rows.
 
-Expect `completed` and one result per saved prompt version and configured provider. In Compose mode, the eval worker consumes the Redis job. In local mode, the gateway runs the background task itself.
+## Benchmark and remaining gaps
 
-The live EC2 deployment completed a `refund-eval` v1/v2 comparison across Groq and Gemini. All four rows had zero call errors and 1.0 accuracy on the two-example dataset. This confirms the eval flow; two examples are only a smoke check, not a robust quality benchmark.
+The EC2 host ran 50 concurrent streams using the local mock provider (25 ms simulated provider delay). All 50 streams completed. Measured gateway pre-provider p50 was **42.57 ms** and p95 was **67.41 ms**, so the under-50-ms p95 target was missed by about 17 ms. This was a mock-provider load check, not a live Groq/Gemini benchmark.
 
-## Admin API and evaluator hooks
+Shadow traffic is off in the live deployment. When enabled, it sends sampled non-streaming requests to a candidate provider in the background, keeps the primary response for the user, and records a comparison report. It adds provider calls and cost.
 
-The admin UI at `/admin` can create teams; change RPM, token and INR budgets, and routing policy; issue and revoke API keys; save and promote prompts; run evals; and view traces and shadow reports. Admin API endpoints require `Authorization: Bearer $ADMIN_TOKEN`.
+## Known limits
 
-The automated-test hooks keep their required contract and are enabled only when `ENABLE_TEST_HOOKS=true`:
-
-| Endpoint | Behavior |
-|---|---|
-| `POST /api/eval/team` | Accepts optional `rpm`, `budget_inr`, and `blocked_topics`; returns `{"api_key":"..."}` |
-| `GET /api/eval/providers` | Returns provider names accepted by the chaos header |
-| `POST /v1/chat/completions` with `model: "auto"` | Routes using the team’s policy |
-
-Other useful endpoints include `GET /api/admin/dashboard`, `GET /api/admin/prompts/{name}`, `POST /api/admin/prompts/{name}/promote/{version}`, `GET /api/admin/evals/jobs/{id}`, and `GET /api/admin/shadow-report`.
-
-## Shadow traffic
-
-Shadowing is off by default. Set `SHADOW_PROVIDER` to `groq` or `gemini` and set `SHADOW_SAMPLE_RATE` from `0` to `1`. Sampled non-streaming requests call the candidate in the background; the candidate response does not replace the user response. Compare similarity, latency, and estimated candidate cost at `/api/admin/shadow-report`. The similarity score is a basic normalized text/tool-call comparison, not a task-specific quality evaluation.
-
-## Tests and load check
-
-Run the core unit checks:
-
-```powershell
-uv run python -m unittest discover -s tests
-```
-
-Run the 50-stream mock-provider harness locally:
-
-```powershell
-uv run python scripts/load_test.py --concurrency 50
-```
-
-The harness uses an in-process mock provider with a 25 ms delay, warms each path with 10 streams, and uses no provider credentials. To run it on the EC2 host, use:
-
-```bash
-sudo docker compose run --rm gateway python scripts/load_test.py --concurrency 50
-```
-
-The latest EC2 run completed all 50 measured streams. Gateway pre-provider p50 was **42.57 ms** and p95 was **67.41 ms**, so it missed the under-50-ms p95 target by about 17 ms. The provider was the local mock, not Groq or Gemini. That run reported 0 dashboard traces because the Compose trace worker wrote to the deployment database while the harness used an isolated database; live traces were separately confirmed in the admin UI. Do not treat the harness's shadow comparison as live shadow traffic.
-
-## Design limits
-
-- Redis Streams and separate trace/eval workers are enabled in Compose mode. The local `uvicorn` mode uses in-process queues.
-- Redis queue data uses AOF persistence. Team, key, usage, trace, and report data still use SQLite; this is a reference deployment, not a high-write production database.
-- RPM windows, provider circuit breakers, and team snapshots are in process. Multiple gateway replicas do not share this state yet.
-- Stream usage is accounted when the provider includes it. Since usage may arrive only at stream completion, a stream can cross a budget before the gateway knows its final usage. Later requests are blocked using updated totals.
-- Provider retries and fallback can happen before an SSE response starts. The gateway cannot safely switch providers after it has sent response bytes.
-- Shadow comparison is currently limited to non-streaming requests.
-- The local 50-stream benchmark currently misses the under-50 ms p95 goal.
+- The deployment has one EC2 host and SQLite storage, with no high-availability failover.
+- RPM windows, provider circuit breakers, and team snapshots are in process; multiple gateway replicas would not share this state.
+- Stream usage is accounted when the provider supplies usage, typically at completion. A stream can cross a budget before final usage is known.
+- Fallback can occur before an SSE response starts. The gateway cannot switch providers after response bytes have been sent.
+- Semantic caching is restricted to eligible requests; tool/schema/conversation requests use exact matching.
+- Shadow comparison covers non-streaming requests only and is disabled by default.
