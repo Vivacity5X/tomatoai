@@ -273,7 +273,7 @@ $result | ConvertTo-Json -Depth 10
 
 Expect `completed` and one result per saved prompt version and configured provider. In Compose mode, the eval worker consumes the Redis job. In local mode, the gateway runs the background task itself.
 
-The live EC2 deployment has completed queued eval jobs across both Groq and Gemini. Check each job's `status_url` for `completed` and inspect its result report.
+The live EC2 deployment has completed queued eval jobs. A `completed` status confirms the worker ran; inspect the job's `result` and verify it contains rows for saved prompt versions and both configured providers before claiming a model comparison.
 
 ## Admin API and evaluator hooks
 
@@ -301,13 +301,19 @@ Run the core unit checks:
 uv run python -m unittest discover -s tests
 ```
 
-Run the local 50-stream harness:
+Run the 50-stream mock-provider harness locally:
 
 ```powershell
 uv run python scripts/load_test.py --concurrency 50
 ```
 
-The harness uses an in-process mock provider with a 25 ms delay, warms each path with 10 streams, and uses no provider credentials. On the Windows development workspace, the latest run completed all 50 measured streams, dropped 0 traces, and recorded 1 shadow comparison. Gateway pre-provider processing p95 was **295 ms**, which does **not** meet the 50 ms target. Repeat the benchmark on the target deployment host before making a performance claim.
+The harness uses an in-process mock provider with a 25 ms delay, warms each path with 10 streams, and uses no provider credentials. To run it on the EC2 host, use:
+
+```bash
+sudo docker compose run --rm gateway python scripts/load_test.py --concurrency 50
+```
+
+The latest EC2 run completed all 50 measured streams. Gateway pre-provider p50 was **42.57 ms** and p95 was **67.41 ms**, so it missed the under-50-ms p95 target by about 17 ms. The provider was the local mock, not Groq or Gemini. That run reported 0 dashboard traces because the Compose trace worker wrote to the deployment database while the harness used an isolated database; live traces were separately confirmed in the admin UI. Do not treat the harness's shadow comparison as live shadow traffic.
 
 ## Design limits
 
