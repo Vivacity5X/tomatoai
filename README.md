@@ -273,7 +273,7 @@ $result | ConvertTo-Json -Depth 10
 
 Expect `completed` and one result per saved prompt version and configured provider. In Compose mode, the eval worker consumes the Redis job. In local mode, the gateway runs the background task itself.
 
-**Current deployment note:** The EC2 demo's eval worker is running but has not consumed queued Redis jobs during deployment checks. Background eval completion is not confirmed on the live instance; use local mode to demonstrate eval results until this is fixed.
+The live EC2 deployment has completed queued eval jobs across both Groq and Gemini. Check each job's `status_url` for `completed` and inspect its result report.
 
 ## Admin API and evaluator hooks
 
