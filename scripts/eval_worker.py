@@ -15,13 +15,19 @@ async def main():
     try:await client.xgroup_create(STREAM,GROUP,id="0-0",mkstream=True)
     except ResponseError as e:
         if "BUSYGROUP" not in str(e):raise
+    print(f"eval worker ready: stream={STREAM} group={GROUP} consumer={CONSUMER}",flush=True)
     while True:
         pending=await client.xreadgroup(GROUP,CONSUMER,{STREAM:"0"},count=1)
-        if not pending:pending=await client.xreadgroup(GROUP,CONSUMER,{STREAM:">"},count=1,block=5000)
-        for stream,entries in pending:
-            for entry_id,fields in entries:
-                await run_eval_job(fields["job_id"],json.loads(fields["payload"]))
-                await client.xack(STREAM,GROUP,entry_id)
-                await client.xdel(STREAM,entry_id)
+        entries=[item for _,stream_entries in (pending or []) for item in stream_entries]
+        if not entries:
+            fresh=await client.xreadgroup(GROUP,CONSUMER,{STREAM:">"},count=1,block=5000)
+            entries=[item for _,stream_entries in (fresh or []) for item in stream_entries]
+        for entry_id,fields in entries:
+            job_id=fields["job_id"]
+            print(f"eval worker received job {job_id}",flush=True)
+            await run_eval_job(job_id,json.loads(fields["payload"]))
+            await client.xack(STREAM,GROUP,entry_id)
+            await client.xdel(STREAM,entry_id)
+            print(f"eval worker completed job {job_id}",flush=True)
 
 if __name__=="__main__":asyncio.run(main())
