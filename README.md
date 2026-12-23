@@ -19,6 +19,44 @@ The demo runs on one Ubuntu EC2 instance with Docker Compose. Caddy terminates H
 
 The admin UI and admin APIs require the private `ADMIN_TOKEN`. It is not included here. API keys are returned only once by the team-creation endpoint; keep them private.
 
+## Setup and configuration
+
+The judge walkthrough below uses the deployed HTTPS service; it does not require a local server. The environment-variable template is [`.env.example`](.env.example). On the EC2 host, the private `.env` file supplies provider keys, the admin token, and the deployment hostname. Never commit that file.
+
+Key settings in `.env.example`:
+
+| Variable | Purpose |
+|---|---|
+| `GROQ_API_KEY`, `GEMINI_API_KEY` | Provider credentials; blank in the example file. |
+| `GROQ_MODEL`, `GEMINI_MODEL` | Chat models used by routing. |
+| `EMBED_MODEL` | Gemini embedding model for eligible semantic-cache requests. |
+| `ADMIN_TOKEN` | Private admin UI/API login; replace the placeholder with a random secret. |
+| `ENABLE_TEST_HOOKS` | Enables the judge team-creation and provider-list endpoints. It is `false` by default. |
+| `CACHE_THRESHOLD`, `CACHE_TTL` | Semantic-cache similarity threshold and lifetime in seconds. |
+| `USD_INR`, provider `*_USD_IN`, `*_USD_OUT` | Rates used to estimate provider spend in INR. |
+| `REDIS_URL` | Blank in the template; Docker Compose supplies the internal Redis URL. |
+| `SHADOW_PROVIDER`, `SHADOW_SAMPLE_RATE` | Optional shadow candidate and sampling rate. Empty/zero disables it. |
+| `DOMAIN` | Caddy hostname; set it to the DNS name used for public HTTPS. |
+
+For an existing EC2 checkout, deploy a code update with `git pull origin main`, then `sudo docker compose up -d --build gateway trace-worker eval-worker`. Caddy and Redis do not need rebuilding for ordinary Python changes. Restart the gateway after changing gateway environment variables.
+
+For first-time operator configuration on the EC2 host (the repository checkout is already present), use:
+
+```bash
+cd ~/tomatoai
+cp .env.example .env
+nano .env
+sudo docker compose up --build -d
+```
+
+Set the provider keys, a newly generated admin token, `DOMAIN` to the DNS hostname, and `ENABLE_TEST_HOOKS=true` for judge hooks. Leave `REDIS_URL` blank because Compose injects its internal Redis address. Judges can skip these host setup steps and use the live URL above.
+
+## Test logins and keys
+
+There are no shared demo usernames or passwords. The admin UI asks for the private `ADMIN_TOKEN` configured on the server. Judges should receive it only through a private channel if admin access is part of the walkthrough; it must not be placed in this README or the public repository.
+
+For API testing, `POST /api/eval/team` creates a disposable team and returns a one-time `api_key`. Use it as `Authorization: Bearer <api_key>`. The key is not recoverable from the server after the response, so keep it in the test shell and do not publish it.
+
 ## What it does
 
 - Accepts OpenAI-shaped chat requests, SSE streaming, and tool-call payloads.
@@ -51,6 +89,8 @@ flowchart LR
 ```
 
 The gateway handles requests. Redis Streams carry trace and eval jobs to background workers. SQLite stores teams, keys, usage, prompt versions, traces, eval runs, and mock orders. Docker Compose restarts the containers after an instance reboot.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the detailed request flow, table relationships, state ownership, and trade-offs.
 
 ## Judge walkthrough
 
@@ -165,6 +205,33 @@ Trace, team, prompt, and evaluation data are protected by admin authentication. 
 The live deployment has a `refund-eval` prompt v1/v2 comparison across Groq and Gemini. It completed with four result rows, zero call errors, and 1.0 accuracy on a two-example dataset. This confirms the eval job and worker flow; two examples are only a smoke check, not a reliable quality benchmark.
 
 An authorized admin can inspect reports at `GET /api/admin/evals/jobs/{id}` and prompt versions at `GET /api/admin/prompts/{name}`. A `completed` job should be checked for non-empty result rows.
+
+## Feature status
+
+| Area | Status | Live evidence / limitation |
+|---|---|---|
+| M1 Gateway | Verified | OpenAI-shaped completion, SSE, bearer team keys, two providers, refund-agent tool events. |
+| M2 Routing and resilience | Verified in core path | `model:auto` and the chaos fallback were exercised. The live check did not force provider 429/5xx/timeouts individually. |
+| M3 Budgets and limits | Verified | RPM, INR budget, and token budget return 429; rejected provider usage is recorded in team totals and traces. |
+| M4 Semantic cache | Partially verified | Exact-repeat cache hit and cross-team isolation were checked live. Embedding similarity behavior was not separately measured in the live walkthrough. |
+| M5 Guardrails | Verified in sampled cases | Topic blocking, PII redaction, and valid JSON-schema output were checked. The automatic repair retry was not deliberately forced. |
+| M6 Prompts and evals | Verified as a smoke check | `refund-eval` v1/v2 completed on Groq and Gemini with four rows, zero call errors, and 1.0 accuracy on two examples. The dataset is too small to claim broad quality. |
+| M7 Observability | Verified | Live traces and team spend appear in the admin dashboard; the trace worker is running. |
+| M8 Reference agent | Verified | Refund lookup returned tool events and a resolution using the mock order store. |
+| G1 Admin UI | Available | Protected by the private admin token. |
+| G2 Load target | Not met | 50 mock-provider streams completed; gateway pre-provider p95 was 67.41 ms versus the 50 ms target. |
+| G3 Shadow traffic | Disabled | The code path exists, but the live deployment has `SHADOW_SAMPLE_RATE=0`. |
+
+## AI usage log
+
+| Runtime use | Provider/model setting | What is recorded |
+|---|---|---|
+| Chat completions, tool selection, and refund-agent responses | `GROQ_MODEL` and `GEMINI_MODEL` | Provider, model, input/output tokens when supplied, latency, fallback/cache flags, and estimated INR cost are written to traces. |
+| Semantic-cache embeddings | `EMBED_MODEL` on Gemini | Used for eligible single-turn requests. Embedding-call cost is not currently included in per-request INR trace totals. |
+| Prompt evaluations | Both configured chat providers | Each prompt-version/provider row records accuracy, latency, estimated cost, and call-error count. |
+| Shadow candidate calls | `SHADOW_PROVIDER` when sampling is enabled | Candidate latency, estimated cost, and similarity go to shadow reports. Shadow is off in the live environment. |
+
+User text is redacted before provider calls. Traces contain request metadata and usage, not raw prompts or model responses.
 
 ## Benchmark and remaining gaps
 
