@@ -318,7 +318,20 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
         log_trace(team["id"],"none",body.get("model","auto"),0,0,0,latency,False,True,";".join(errors))
         raise HTTPException(502,"All configured providers failed",headers={"X-Tomato-Route-Errors":str(errors)})
     tin,tout=tokens_of(response); cost=cost_of(chosen,tin,tout)
-    if team.get("tokens",0)+tin+tout>team.get("token_budget",5000000): raise HTTPException(429,"Team token budget exceeded")
+    def record_usage(error=None,cache_response=False):
+        with db() as c:
+            c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
+            if cache_response and not chaos_requested:
+                c.execute("INSERT OR REPLACE INTO cache(team_id,key,response,created,embedding,scope) VALUES(?,?,?,?,?,?)",(team["id"],key,json.dumps(response),time.time(),json.dumps(cache_embedding) if cache_embedding else None,cache_scope))
+        apply_cached_usage(team["id"],tin+tout,cost)
+        log_trace(team["id"],chosen,PROVIDERS[chosen]["model"],tin,tout,cost,latency,False,len(errors)>0,error)
+
+    if team.get("tokens",0)+tin+tout>team.get("token_budget",5000000):
+        record_usage("Team token budget exceeded")
+        raise HTTPException(429,"Team token budget exceeded")
+    if team["spent"]+cost>team["budget_inr"]:
+        record_usage("Team INR budget exceeded")
+        raise HTTPException(429,"Team INR budget exceeded")
     schema=(body.get("response_format") or {}).get("json_schema",{}).get("schema")
     if schema:
         try: validate_schema(json.loads(response["choices"][0]["message"]["content"]),schema)
@@ -331,13 +344,13 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
                 repair_in,repair_out=tokens_of(fixed)
                 response=fixed; tin+=repair_in;tout+=repair_out;cost=cost_of(chosen,tin,tout)
             except Exception: raise HTTPException(502,"Provider response did not match the requested JSON schema")
-    if team["spent"]+cost>team["budget_inr"]: raise HTTPException(429,"Team INR budget exceeded")
-    with db() as c:
-        c.execute("UPDATE teams SET spent=spent+?,tokens=tokens+? WHERE id=?",(cost,tin+tout,team["id"]))
-        if not chaos_requested:
-            c.execute("INSERT OR REPLACE INTO cache(team_id,key,response,created,embedding,scope) VALUES(?,?,?,?,?,?)",(team["id"],key,json.dumps(response),time.time(),json.dumps(cache_embedding) if cache_embedding else None,cache_scope))
-    apply_cached_usage(team["id"],tin+tout,cost)
-    log_trace(team["id"],chosen,PROVIDERS[chosen]["model"],tin,tout,cost,latency,False,len(errors)>0,None)
+    if team.get("tokens",0)+tin+tout>team.get("token_budget",5000000):
+        record_usage("Team token budget exceeded")
+        raise HTTPException(429,"Team token budget exceeded")
+    if team["spent"]+cost>team["budget_inr"]:
+        record_usage("Team INR budget exceeded")
+        raise HTTPException(429,"Team INR budget exceeded")
+    record_usage(cache_response=True)
     if SHADOW_PROVIDER in PROVIDERS and SHADOW_PROVIDER!=chosen and PROVIDERS[SHADOW_PROVIDER]["key"] and random.random()<SHADOW_SAMPLE_RATE:
         asyncio.create_task(shadow_request(team,body,response,chosen,SHADOW_PROVIDER,latency))
     return response
