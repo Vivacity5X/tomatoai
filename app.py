@@ -357,6 +357,8 @@ async def chat(req: Request, authorization: str|None=Header(None), x_tomato_chao
 
 async def stream_chat(body,team,chaos,request_started):
     routes=pick(team["policy"]); failed=(chaos or "").replace("fail-provider=","").strip()
+    client_stream_options=body.get("stream_options")
+    expose_usage_chunk=isinstance(client_stream_options,dict) and bool(client_stream_options.get("include_usage"))
     if failed in routes: routes.remove(failed); routes.append(failed)
     errors=[]
     for name in routes:
@@ -372,11 +374,16 @@ async def stream_chat(body,team,chaos,request_started):
         pre_provider_ms=0.0
         try:
             p=PROVIDERS[name]; headers={"Authorization":f"Bearer {p['key']}","Content-Type":"application/json"}
+            provider_body={**body,"model":p["model"]}
+            if name=="gemini":
+                provider_stream_options=provider_body.get("stream_options")
+                if not isinstance(provider_stream_options,dict):provider_stream_options={}
+                provider_body["stream_options"]={**provider_stream_options,"include_usage":True}
             upstream=None
             for attempt in range(3):
                 try:
                     if attempt==0:pre_provider_ms=(time.perf_counter()-request_started)*1000
-                    upstream=await client.send(client.build_request("POST",p["url"],headers=headers,json={**body,"model":p["model"]}),stream=True)
+                    upstream=await client.send(client.build_request("POST",p["url"],headers=headers,json=provider_body),stream=True)
                     upstream.raise_for_status();break
                 except (httpx.RequestError,httpx.HTTPStatusError) as e:
                     if upstream is not None:await upstream.aclose();upstream=None
@@ -391,14 +398,14 @@ async def stream_chat(body,team,chaos,request_started):
                         if line:
                             frame.append(line); continue
                         if not frame: continue
-                        out,usage,done=filter_sse_frame(frame)
+                        out,usage,done=filter_sse_frame(frame,include_usage_chunk=expose_usage_chunk)
                         frame=[]
                         if usage:
                             tin=int(usage.get("prompt_tokens",tin) or tin); tout=int(usage.get("completion_tokens",tout) or tout)
                         if out: yield out.encode("utf-8")
                         if done: break
                     if frame:
-                        out,usage,done=filter_sse_frame(frame)
+                        out,usage,done=filter_sse_frame(frame,include_usage_chunk=expose_usage_chunk)
                         if usage:
                             tin=int(usage.get("prompt_tokens",tin) or tin); tout=int(usage.get("completion_tokens",tout) or tout)
                         if out: yield out.encode("utf-8")
@@ -423,7 +430,7 @@ async def stream_chat(body,team,chaos,request_started):
             continue
     raise HTTPException(502,"All configured providers failed",headers={"X-Tomato-Route-Errors":str(errors)})
 
-def filter_sse_frame(lines):
+def filter_sse_frame(lines,include_usage_chunk=True):
     data=[line[5:].strip() for line in lines if line.startswith("data:")]
     if not data: return "\n".join(lines)+"\n\n",None,False
     payload="\n".join(data)
@@ -440,6 +447,9 @@ def filter_sse_frame(lines):
             for field in ("reasoning","reasoning_content","analysis"): delta.pop(field,None)
             if delta.get("channel") in ("analysis","reasoning"): delta.pop("channel",None)
     choices=obj.get("choices",[])
+    if usage and not choices:
+        encoded="data: "+json.dumps(obj,separators=(",",":"))+"\n\n"
+        return (encoded if include_usage_chunk else ""),usage,False
     if choices and all(not ch.get("delta") and ch.get("finish_reason") is None for ch in choices):
         if usage: return "data: "+json.dumps(obj,separators=(",",":"))+"\n\n",usage,False
         return "",None,False
